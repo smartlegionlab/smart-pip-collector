@@ -6,6 +6,8 @@ and downloading their archives for local installation.
 import os
 import sys
 import re
+import json
+import threading
 import concurrent.futures
 import subprocess
 import time
@@ -13,7 +15,7 @@ import argparse
 from pathlib import Path
 from collections import defaultdict
 from datetime import datetime
-from typing import Dict, Set, Tuple, List, Optional
+from typing import Dict, Set, Tuple, List, Optional, Any
 
 
 class Colors:
@@ -53,6 +55,23 @@ def print_header(message: str):
     print_colored(f"{'=' * 60}", Colors.BLUE)
     print_colored(f"{message}", Colors.BOLD + Colors.BLUE)
     print_colored(f"{'=' * 60}", Colors.BLUE)
+
+
+class DownloadTracker:
+    def __init__(self):
+        self.total = 0
+        self.completed = 0
+        self.failed = 0
+        self.lock = threading.Lock()
+    
+    def update(self, success: bool):
+        with self.lock:
+            self.completed += 1
+            if not success:
+                self.failed += 1
+    
+    def get_progress_string(self) -> str:
+        return f"[{self.completed}/{self.total}/{self.failed}]"
 
 
 def parse_requirement(line: str) -> Tuple[Optional[str], Optional[str]]:
@@ -109,10 +128,16 @@ def find_requirements_files(directory: str) -> List[str]:
     return requirements_files
 
 
-def collect_dependencies(requirements_files: List[str]) -> Dict[str, Set[str]]:
-    dependencies = defaultdict(set)
+def get_project_name_from_path(file_path: str) -> str:
+    path = Path(file_path)
+    return path.parent.name
+
+
+def collect_dependencies(requirements_files: List[str]) -> Dict[str, Tuple[Set[str], List[str]]]:
+    dependencies = defaultdict(lambda: (set(), []))
 
     for file_path in requirements_files:
+        project_name = get_project_name_from_path(file_path)
         print_info(f"Processing {file_path}...")
 
         try:
@@ -121,12 +146,18 @@ def collect_dependencies(requirements_files: List[str]) -> Dict[str, Set[str]]:
                     package, version = parse_requirement(line)
 
                     if package:
+                        versions_set, projects_list = dependencies[package]
+
                         if version:
-                            dependencies[package].add(version)
+                            versions_set.add(version)
                             print_colored(f"    Added {package}=={version}", Colors.GREEN)
                         else:
-                            dependencies[package].add("any")
+                            versions_set.add("any")
                             print_colored(f"    Added {package} (no version)", Colors.WARNING)
+
+                        if project_name not in projects_list:
+                            projects_list.append(project_name)
+
                     elif line.strip() and not line.startswith('#'):
                         print_warning(f"    Line {line_num}: '{line.strip()}' not recognized")
 
@@ -146,7 +177,18 @@ def get_optimal_workers() -> int:
         return 8
 
 
-def download_package(package_name: str, version: str, target_dir: Path) -> Tuple[bool, str]:
+def download_package(package_name: str, version: str, target_dir: Path, 
+                     source_projects: List[str], tracker: DownloadTracker) -> Tuple[bool, str, Dict[str, Any]]:
+    metadata = {
+        'package': package_name,
+        'version': version,
+        'source_projects': source_projects,
+        'timestamp': datetime.now().isoformat(),
+        'success': False,
+        'error': None,
+        'files': []
+    }
+    
     try:
         package_dir = target_dir / package_name
         package_dir.mkdir(parents=True, exist_ok=True)
@@ -159,6 +201,7 @@ def download_package(package_name: str, version: str, target_dir: Path) -> Tuple
                 '--no-deps'
             ]
             version_str = "latest"
+            version_dir = package_dir
         else:
             version_dir = package_dir / version
             version_dir.mkdir(parents=True, exist_ok=True)
@@ -171,55 +214,115 @@ def download_package(package_name: str, version: str, target_dir: Path) -> Tuple
             ]
             version_str = version
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        
+        downloaded_files = list(version_dir.glob('*'))
+        metadata['files'] = [str(f.name) for f in downloaded_files]
 
         if result.returncode == 0:
-            return True, f"Downloaded successfully {package_name} ({version_str})"
+            metadata['success'] = True
+            
+            report_data = {
+                'package': package_name,
+                'version': version,
+                'download_time': datetime.now().isoformat(),
+                'source_projects': source_projects,
+                'status': 'success',
+                'files': metadata['files']
+            }
+            report_path = version_dir / '.download_report.json'
+            with open(report_path, 'w') as f:
+                json.dump(report_data, f, indent=2)
+            
+            tracker.update(True)
+            return True, f"Downloaded successfully {package_name} ({version_str})", metadata
         else:
             error_msg = result.stderr.strip() or result.stdout.strip()
-            return False, f"Download error {package_name} ({version_str}): {error_msg[:100]}"
+            metadata['error'] = error_msg[:200]
+            
+            report_data = {
+                'package': package_name,
+                'version': version,
+                'download_time': datetime.now().isoformat(),
+                'source_projects': source_projects,
+                'status': 'failed',
+                'error': error_msg[:200],
+                'files': metadata['files']
+            }
+            report_path = version_dir / '.error_report.json' if version != "any" else package_dir / '.error_report.json'
+            with open(report_path, 'w') as f:
+                json.dump(report_data, f, indent=2)
+            
+            tracker.update(False)
+            return False, f"Download error {package_name} ({version_str}): {error_msg[:100]}", metadata
 
+    except subprocess.TimeoutExpired:
+        metadata['error'] = "Download timeout (300s)"
+        tracker.update(False)
+        return False, f"Timeout downloading {package_name} ({version_str})", metadata
     except Exception as e:
-        return False, f"Exception when downloading {package_name}: {str(e)}"
+        metadata['error'] = str(e)
+        tracker.update(False)
+        return False, f"Exception when downloading {package_name}: {str(e)}", metadata
 
 
-def download_all_packages(dependencies: Dict[str, Set[str]], target_dir: Path, max_workers: int):
-    total_packages = sum(len(versions) for versions in dependencies.values())
-    completed = 0
+def download_all_packages(dependencies: Dict[str, Tuple[Set[str], List[str]]], 
+                         target_dir: Path, max_workers: int):
+    total_packages = sum(len(versions) for versions, _ in dependencies.values())
+    tracker = DownloadTracker()
+    tracker.total = total_packages
+    
+    all_metadata = []
     failed_packages = []
 
     print_info(f"Starting downloading {total_packages} packages to {target_dir}")
 
     download_tasks = []
-    for package_name, versions in dependencies.items():
+    for package_name, (versions, projects) in dependencies.items():
         for version in versions:
-            download_tasks.append((package_name, version))
+            download_tasks.append((package_name, version, projects))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_task = {
-            executor.submit(download_package, package_name, version, target_dir):
+            executor.submit(download_package, package_name, version, target_dir, projects, tracker):
                 (package_name, version)
-            for package_name, version in download_tasks
+            for package_name, version, projects in download_tasks
         }
 
         for future in concurrent.futures.as_completed(future_to_task):
             package_name, version = future_to_task[future]
-            completed += 1
 
             try:
-                success, message = future.result(timeout=300)
+                success, message, metadata = future.result(timeout=320)
+                all_metadata.append(metadata)
 
                 if success:
-                    print_success(f"[{completed}/{total_packages}] {message}")
+                    print_success(f"{tracker.get_progress_string()} {message}")
                 else:
-                    print_error(f"[{completed}/{total_packages}] {message}")
+                    print_error(f"{tracker.get_progress_string()} {message}")
                     failed_packages.append(f"{package_name} ({version})")
 
             except Exception as e:
-                print_error(f"[{completed}/{total_packages}] Error while processing {package_name}: {str(e)}")
+                print_error(f"{tracker.get_progress_string()} Error while processing {package_name}: {str(e)}")
                 failed_packages.append(f"{package_name} ({version})")
+                tracker.update(False)
+    
+    try:
+        global_report = {
+            'timestamp': datetime.now().isoformat(),
+            'total_packages': total_packages,
+            'successful': total_packages - len(failed_packages),
+            'failed': len(failed_packages),
+            'packages': all_metadata
+        }
+        report_path = target_dir / 'global_download_report.json'
+        with open(report_path, 'w') as f:
+            json.dump(global_report, f, indent=2)
+        print_success(f"Global report saved to {report_path}")
+    except Exception as e:
+        print_warning(f"Failed to save global report: {e}")
 
-    return failed_packages
+    return failed_packages, all_metadata
 
 
 def main():
@@ -235,7 +338,6 @@ def main():
 
     start_time = time.time()
 
-    print_header("Smart Pip Collector")
     print_header("PIP DEPENDENCY COLLECTION SCRIPT")
     print_info(f"Getting Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
@@ -260,15 +362,15 @@ def main():
 
     dependencies = collect_dependencies(requirements_files)
 
-    total_packages = sum(len(versions) for versions in dependencies.values())
-    print_success(f"{len(dependencies)} unique packages collected ({total_packages} variants taking into account versions))")
+    total_packages = sum(len(versions) for versions, _ in dependencies.values())
+    print_success(f"{len(dependencies)} unique packages collected ({total_packages} variants taking into account versions)")
 
     if not dependencies:
         print_error("No dependencies found")
         sys.exit(1)
 
     print_info("Found packages:")
-    for package_name, versions in sorted(dependencies.items()):
+    for package_name, (versions, _) in sorted(dependencies.items()):
         versions_str = ', '.join(sorted(versions))
         print_colored(f"  {package_name}: [{versions_str}]", Colors.CYAN)
 
@@ -288,7 +390,7 @@ def main():
     else:
         max_workers = get_optimal_workers()
 
-    failed_packages = download_all_packages(dependencies, target_base, max_workers)
+    failed_packages, all_metadata = download_all_packages(dependencies, target_base, max_workers)
 
     elapsed_time = time.time() - start_time
     hours = int(elapsed_time // 3600)
@@ -299,11 +401,14 @@ def main():
     print_info(f"Lead time: {hours:02d}:{minutes:02d}:{seconds:02d}")
     print_success(f"Total packages to download: {total_packages}")
     print_success(f"Downloaded successfully: {total_packages - len(failed_packages)}")
+    print_error(f"Failed downloads: {len(failed_packages)}")
 
     if failed_packages:
         print_error(f"Failed to download ({len(failed_packages)}):")
-        for pkg in failed_packages:
+        for pkg in failed_packages[:10]:
             print_colored(f"  - {pkg}", Colors.FAIL)
+        if len(failed_packages) > 10:
+            print_colored(f"  ... and {len(failed_packages) - 10} more (see global report)", Colors.FAIL)
     else:
         print_success("All packages downloaded successfully!")
 
@@ -315,12 +420,12 @@ def main():
     try:
         all_req_path = target_base / 'all_requirements.txt'
         with open(all_req_path, 'w') as f:
-            for package_name, versions in sorted(dependencies.items()):
+            for package_name, (versions, projects) in sorted(dependencies.items()):
                 for version in sorted(versions):
                     if version == "any":
-                        f.write(f"{package_name}\n")
+                        f.write(f"{package_name}  # from projects: {', '.join(projects)}\n")
                     else:
-                        f.write(f"{package_name}=={version}\n")
+                        f.write(f"{package_name}=={version}  # from projects: {', '.join(projects)}\n")
         print_success(f"A common dependency file has been created: {all_req_path}")
     except Exception as e:
         print_warning(f"Failed to create shared dependency file: {e}")
@@ -335,6 +440,5 @@ if __name__ == "__main__":
     except Exception as e:
         print_error(f"Unhandled error: {e}")
         import traceback
-
         traceback.print_exc()
         sys.exit(1)
