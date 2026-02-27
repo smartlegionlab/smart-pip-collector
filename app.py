@@ -62,21 +62,27 @@ class GracefulExiter:
     def add_future(self, future):
         self.futures.append(future)
 
+
 def print_colored(message: str, color: str = '', end: str = '\n'):
     timestamp = datetime.now().strftime('%H:%M:%S')
     print(f"{color}[{timestamp}] {message}{Colors.ENDC}", end=end, flush=True)
 
+
 def print_success(message: str):
     print_colored(f"✓ {message}", Colors.GREEN)
+
 
 def print_info(message: str):
     print_colored(f"ℹ {message}", Colors.CYAN)
 
+
 def print_warning(message: str):
     print_colored(f"⚠ {message}", Colors.WARNING)
 
+
 def print_error(message: str):
     print_colored(f"✗ {message}", Colors.FAIL)
+
 
 def print_header(message: str):
     print_colored(f"{'=' * 60}", Colors.BLUE)
@@ -200,21 +206,18 @@ def collect_dependencies(requirements_files: List[str]) -> Dict[str, Tuple[Set[s
 def get_optimal_workers() -> int:
     try:
         cpu_count = os.cpu_count() or 4
-        workers = min(cpu_count, 4)
-        print_info(f"Using {workers} threads")
+        workers = cpu_count * 2
+        print_info(f"Using {workers} threads (CPU: {cpu_count})")
         return workers
     except Exception:
-        return 2
+        return 8
 
 
 def is_rate_limited(error_message: str) -> bool:
     rate_limit_patterns = [
         '429',
         'too many requests',
-        'rate limit',
-        'timeout',
-        'connection refused',
-        'connection reset'
+        'rate limit'
     ]
     error_lower = error_message.lower()
     return any(pattern in error_lower for pattern in rate_limit_patterns)
@@ -222,7 +225,7 @@ def is_rate_limited(error_message: str) -> bool:
 
 def download_package(package_name: str, version: str, target_dir: Path, 
                      source_projects: List[str], tracker: DownloadTracker,
-                     exiter: GracefulExiter, delay: float = 1.0) -> Tuple[bool, str, Dict[str, Any]]:
+                     exiter: GracefulExiter) -> Tuple[bool, str, Dict[str, Any]]:
     
     metadata = {
         'package': package_name,
@@ -240,7 +243,7 @@ def download_package(package_name: str, version: str, target_dir: Path,
         tracker.update(False, cancelled=True)
         return False, f"Cancelled {package_name} ({version})", metadata
     
-    time.sleep(delay + random.uniform(0.5, 1.5))
+    time.sleep(random.uniform(0.1, 0.3))
     
     if exiter.is_shutdown_requested():
         metadata['cancelled'] = True
@@ -256,9 +259,7 @@ def download_package(package_name: str, version: str, target_dir: Path,
                 sys.executable, '-m', 'pip', 'download',
                 '--dest', str(package_dir),
                 package_name,
-                '--no-deps',
-                '--timeout', '30',
-                '--retries', '3'
+                '--no-deps'
             ]
             version_str = "latest"
             version_dir = package_dir
@@ -270,9 +271,7 @@ def download_package(package_name: str, version: str, target_dir: Path,
                 sys.executable, '-m', 'pip', 'download',
                 '--dest', str(version_dir),
                 f"{package_name}=={version}",
-                '--no-deps',
-                '--timeout', '30',
-                '--retries', '3'
+                '--no-deps'
             ]
             version_str = version
 
@@ -365,11 +364,10 @@ def download_all_packages(dependencies: Dict[str, Tuple[Set[str], List[str]]],
         exiter.set_executor(executor)
         future_to_task = {}
         
-        for i, (package_name, version, projects) in enumerate(download_tasks):
+        for package_name, version, projects in download_tasks:
             if exiter.is_shutdown_requested():
                 break
-            delay = 1.0 + (i // 50)
-            future = executor.submit(download_package, package_name, version, target_dir, projects, tracker, exiter, delay)
+            future = executor.submit(download_package, package_name, version, target_dir, projects, tracker, exiter)
             exiter.add_future(future)
             future_to_task[future] = (package_name, version)
 
@@ -430,7 +428,6 @@ def main():
     parser.add_argument('directory', help='Search directory requirements.txt')
     parser.add_argument('--output', '-o', help='Directory for saving archives (default ~/pip_packages)')
     parser.add_argument('--workers', '-w', type=int, help='Number of threads to download')
-    parser.add_argument('--delay', '-d', type=float, default=1.0, help='Base delay between requests in seconds (default: 1.0)')
     parser.add_argument('--resume', '-r', action='store_true', help='Resume failed downloads from previous run')
 
     args = parser.parse_args()
@@ -503,8 +500,6 @@ def main():
         print_info(f"We use the specified number of threads: {max_workers}")
     else:
         max_workers = get_optimal_workers()
-
-    print_info(f"Using base delay of {args.delay} seconds between requests")
     
     if args.resume and existing_failed:
         print_info("Resume mode: will retry failed packages")
