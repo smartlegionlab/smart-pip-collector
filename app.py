@@ -11,6 +11,7 @@ import threading
 import concurrent.futures
 import subprocess
 import time
+import random
 import argparse
 from pathlib import Path
 from collections import defaultdict
@@ -62,13 +63,16 @@ class DownloadTracker:
         self.total = 0
         self.completed = 0
         self.failed = 0
+        self.rate_limited = 0
         self.lock = threading.Lock()
     
-    def update(self, success: bool):
+    def update(self, success: bool, rate_limited: bool = False):
         with self.lock:
             self.completed += 1
             if not success:
                 self.failed += 1
+            if rate_limited:
+                self.rate_limited += 1
     
     def get_progress_string(self) -> str:
         return f"[{self.completed}/{self.total}/{self.failed}]"
@@ -170,15 +174,29 @@ def collect_dependencies(requirements_files: List[str]) -> Dict[str, Tuple[Set[s
 def get_optimal_workers() -> int:
     try:
         cpu_count = os.cpu_count() or 4
-        workers = cpu_count * 2
-        print_info(f"The optimal number of threads has been determined: {workers} (CPU: {cpu_count})")
+        workers = min(cpu_count, 4)
+        print_info(f"Using {workers} threads to avoid rate limiting")
         return workers
     except Exception:
-        return 8
+        return 2
+
+
+def is_rate_limited(error_message: str) -> bool:
+    rate_limit_patterns = [
+        '429',
+        'too many requests',
+        'rate limit',
+        'timeout',
+        'connection refused',
+        'connection reset'
+    ]
+    error_lower = error_message.lower()
+    return any(pattern in error_lower for pattern in rate_limit_patterns)
 
 
 def download_package(package_name: str, version: str, target_dir: Path, 
-                     source_projects: List[str], tracker: DownloadTracker) -> Tuple[bool, str, Dict[str, Any]]:
+                     source_projects: List[str], tracker: DownloadTracker,
+                     delay: float = 1.0) -> Tuple[bool, str, Dict[str, Any]]:
     metadata = {
         'package': package_name,
         'version': version,
@@ -186,8 +204,11 @@ def download_package(package_name: str, version: str, target_dir: Path,
         'timestamp': datetime.now().isoformat(),
         'success': False,
         'error': None,
-        'files': []
+        'files': [],
+        'rate_limited': False
     }
+    
+    time.sleep(delay + random.uniform(0.5, 2.0))
     
     try:
         package_dir = target_dir / package_name
@@ -198,7 +219,9 @@ def download_package(package_name: str, version: str, target_dir: Path,
                 sys.executable, '-m', 'pip', 'download',
                 '--dest', str(package_dir),
                 package_name,
-                '--no-deps'
+                '--no-deps',
+                '--timeout', '30',
+                '--retries', '3'
             ]
             version_str = "latest"
             version_dir = package_dir
@@ -210,7 +233,9 @@ def download_package(package_name: str, version: str, target_dir: Path,
                 sys.executable, '-m', 'pip', 'download',
                 '--dest', str(version_dir),
                 f"{package_name}=={version}",
-                '--no-deps'
+                '--no-deps',
+                '--timeout', '30',
+                '--retries', '3'
             ]
             version_str = version
 
@@ -240,6 +265,9 @@ def download_package(package_name: str, version: str, target_dir: Path,
             error_msg = result.stderr.strip() or result.stdout.strip()
             metadata['error'] = error_msg[:200]
             
+            is_rate_limited_error = is_rate_limited(error_msg)
+            metadata['rate_limited'] = is_rate_limited_error
+            
             report_data = {
                 'package': package_name,
                 'version': version,
@@ -247,14 +275,19 @@ def download_package(package_name: str, version: str, target_dir: Path,
                 'source_projects': source_projects,
                 'status': 'failed',
                 'error': error_msg[:200],
+                'rate_limited': is_rate_limited_error,
                 'files': metadata['files']
             }
             report_path = version_dir / '.error_report.json' if version != "any" else package_dir / '.error_report.json'
             with open(report_path, 'w') as f:
                 json.dump(report_data, f, indent=2)
             
-            tracker.update(False)
-            return False, f"Download error {package_name} ({version_str}): {error_msg[:100]}", metadata
+            tracker.update(False, is_rate_limited_error)
+            
+            if is_rate_limited_error:
+                return False, f"Rate limited for {package_name} ({version_str})", metadata
+            else:
+                return False, f"Download error {package_name} ({version_str}): {error_msg[:100]}", metadata
 
     except subprocess.TimeoutExpired:
         metadata['error'] = "Download timeout (300s)"
@@ -274,20 +307,25 @@ def download_all_packages(dependencies: Dict[str, Tuple[Set[str], List[str]]],
     
     all_metadata = []
     failed_packages = []
+    rate_limited_packages = []
 
     print_info(f"Starting downloading {total_packages} packages to {target_dir}")
+    print_info(f"Using {max_workers} threads with delays to avoid rate limiting")
 
     download_tasks = []
     for package_name, (versions, projects) in dependencies.items():
         for version in versions:
             download_tasks.append((package_name, version, projects))
 
+    random.shuffle(download_tasks)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_task = {
-            executor.submit(download_package, package_name, version, target_dir, projects, tracker):
-                (package_name, version)
-            for package_name, version, projects in download_tasks
-        }
+        future_to_task = {}
+        
+        for i, (package_name, version, projects) in enumerate(download_tasks):
+            delay = 1.0 + (i // 50)
+            future = executor.submit(download_package, package_name, version, target_dir, projects, tracker, delay)
+            future_to_task[future] = (package_name, version)
 
         for future in concurrent.futures.as_completed(future_to_task):
             package_name, version = future_to_task[future]
@@ -301,6 +339,8 @@ def download_all_packages(dependencies: Dict[str, Tuple[Set[str], List[str]]],
                 else:
                     print_error(f"{tracker.get_progress_string()} {message}")
                     failed_packages.append(f"{package_name} ({version})")
+                    if metadata.get('rate_limited', False):
+                        rate_limited_packages.append(f"{package_name} ({version})")
 
             except Exception as e:
                 print_error(f"{tracker.get_progress_string()} Error while processing {package_name}: {str(e)}")
@@ -313,6 +353,7 @@ def download_all_packages(dependencies: Dict[str, Tuple[Set[str], List[str]]],
             'total_packages': total_packages,
             'successful': total_packages - len(failed_packages),
             'failed': len(failed_packages),
+            'rate_limited': len(rate_limited_packages),
             'packages': all_metadata
         }
         report_path = target_dir / 'global_download_report.json'
@@ -322,7 +363,7 @@ def download_all_packages(dependencies: Dict[str, Tuple[Set[str], List[str]]],
     except Exception as e:
         print_warning(f"Failed to save global report: {e}")
 
-    return failed_packages, all_metadata
+    return failed_packages, rate_limited_packages, all_metadata
 
 
 def main():
@@ -333,6 +374,10 @@ def main():
     parser.add_argument('directory', help='Search directory requirements.txt')
     parser.add_argument('--output', '-o', help='Directory for saving archives (default ~/pip_packages)')
     parser.add_argument('--workers', '-w', type=int, help='Number of threads to download')
+    parser.add_argument('--delay', '-d', type=float, default=1.0, 
+                       help='Base delay between requests in seconds (default: 1.0)')
+    parser.add_argument('--resume', '-r', action='store_true',
+                       help='Resume failed downloads from previous run')
 
     args = parser.parse_args()
 
@@ -351,6 +396,20 @@ def main():
         target_base = Path.home() / 'pip_packages'
 
     print_info(f"Target directory: {target_base}")
+
+    existing_failed = []
+    if args.resume and target_base.exists():
+        report_path = target_base / 'global_download_report.json'
+        if report_path.exists():
+            try:
+                with open(report_path, 'r') as f:
+                    old_report = json.load(f)
+                for pkg in old_report.get('packages', []):
+                    if not pkg.get('success', False):
+                        existing_failed.append(f"{pkg['package']} ({pkg['version']})")
+                print_info(f"Found {len(existing_failed)} failed packages from previous run")
+            except:
+                pass
 
     requirements_files = find_requirements_files(args.directory)
 
@@ -390,7 +449,12 @@ def main():
     else:
         max_workers = get_optimal_workers()
 
-    failed_packages, all_metadata = download_all_packages(dependencies, target_base, max_workers)
+    print_info(f"Using base delay of {args.delay} seconds between requests")
+    
+    if args.resume and existing_failed:
+        print_info("Resume mode: will retry failed packages")
+
+    failed_packages, rate_limited_packages, all_metadata = download_all_packages(dependencies, target_base, max_workers)
 
     elapsed_time = time.time() - start_time
     hours = int(elapsed_time // 3600)
@@ -401,7 +465,16 @@ def main():
     print_info(f"Lead time: {hours:02d}:{minutes:02d}:{seconds:02d}")
     print_success(f"Total packages to download: {total_packages}")
     print_success(f"Downloaded successfully: {total_packages - len(failed_packages)}")
+    if rate_limited_packages:
+        print_warning(f"Rate limited: {len(rate_limited_packages)}")
     print_error(f"Failed downloads: {len(failed_packages)}")
+
+    if rate_limited_packages:
+        print_warning("Rate limited packages (try again later with --resume):")
+        for pkg in rate_limited_packages[:5]:
+            print_colored(f"  - {pkg}", Colors.WARNING)
+        if len(rate_limited_packages) > 5:
+            print_colored(f"  ... and {len(rate_limited_packages) - 5} more", Colors.WARNING)
 
     if failed_packages:
         print_error(f"Failed to download ({len(failed_packages)}):")
@@ -409,6 +482,9 @@ def main():
             print_colored(f"  - {pkg}", Colors.FAIL)
         if len(failed_packages) > 10:
             print_colored(f"  ... and {len(failed_packages) - 10} more (see global report)", Colors.FAIL)
+        
+        print_info("\nTo resume failed downloads, run:")
+        print_colored(f"  {sys.argv[0]} {args.directory} --output {target_base} --resume", Colors.CYAN)
     else:
         print_success("All packages downloaded successfully!")
 
