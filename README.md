@@ -1,4 +1,4 @@
-# Smart Pip Collector <sup>v0.3.0</sup>
+# Smart Pip Collector <sup>v0.4.0</sup>
 
 ---
 
