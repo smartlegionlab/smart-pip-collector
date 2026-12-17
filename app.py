@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 DEFAULT_INDEX_URL = "https://pypi.org/simple/"
 FALLBACK_INDEX_URLS = (
