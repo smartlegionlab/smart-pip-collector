@@ -26,7 +26,7 @@ FALLBACK_INDEX_URLS = (
     "https://pypi.tuna.tsinghua.edu.cn/simple/",
 )
 PIP_NETWORK_TIMEOUT = "15"
-PIP_RETRIES = "2"
+PIP_RETRIES = "1"
 DOWNLOAD_TIMEOUT = 300
 SHUTDOWN_POLL_INTERVAL = 0.5
 SOURCE_FAILURE_THRESHOLD = 2
@@ -538,6 +538,7 @@ class AdapterChain:
         self.lock = threading.Lock()
         self.consecutive_failures: Dict[str, int] = {}
         self.disabled: Set[str] = set()
+        self.preferred: Optional[str] = None
 
     def __bool__(self) -> bool:
         return bool(self.adapters)
@@ -551,12 +552,23 @@ class AdapterChain:
     def active_adapters(self) -> List[IndexAdapter]:
         with self.lock:
             active = [adapter for adapter in self.adapters if adapter.name not in self.disabled]
-        return active or list(self.adapters)
+            preferred = self.preferred
+
+        if not active:
+            return list(self.adapters)
+
+        if preferred is None:
+            return active
+
+        ordered = [adapter for adapter in active if adapter.name == preferred]
+        ordered.extend(adapter for adapter in active if adapter.name != preferred)
+        return ordered
 
     def register(self, result: AdapterResult) -> None:
         if result.success:
             with self.lock:
                 self.consecutive_failures.pop(result.adapter, None)
+                self.preferred = result.adapter
             return
 
         if not is_connectivity_error(result.raw_error or result.error or ''):
@@ -624,6 +636,34 @@ def adapter_name_for(url: str) -> str:
     return netloc or url
 
 
+def configured_index_url() -> Optional[str]:
+    env_value = os.environ.get('PIP_INDEX_URL', '').strip()
+    if env_value:
+        return env_value
+
+    try:
+        completed = subprocess.run(
+            [sys.executable, '-m', 'pip', 'config', 'list'],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if completed.returncode != 0:
+        return None
+
+    for line in completed.stdout.splitlines():
+        key, _, value = line.partition('=')
+        if not key.strip().endswith('index-url'):
+            continue
+        candidate = value.strip().strip('"\'')
+        if candidate:
+            return candidate
+    return None
+
+
 def build_chain(args) -> AdapterChain:
     adapters: List[IndexAdapter] = []
 
@@ -642,6 +682,10 @@ def build_chain(args) -> AdapterChain:
         url = normalize_index_url(args.index_url)
         adapters.append(PipIndexAdapter(adapter_name_for(url), url))
     else:
+        configured = configured_index_url()
+        if configured:
+            url = normalize_index_url(configured)
+            adapters.append(PipIndexAdapter(f"pip-config:{adapter_name_for(url)}", url))
         adapters.append(PipIndexAdapter(adapter_name_for(DEFAULT_INDEX_URL), DEFAULT_INDEX_URL))
         if not args.no_fallback:
             for url in FALLBACK_INDEX_URLS:
