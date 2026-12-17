@@ -1,22 +1,75 @@
-"""
-App for collecting all dependencies from requirements.txt files in a specified directory
-and downloading their archives for local installation.
-"""
-import os
-import sys
-import re
-import json
-import threading
-import concurrent.futures
-import subprocess
-import time
-import random
-import signal
+"""Collects dependencies from requirements.txt files and downloads their archives for offline installation."""
 import argparse
-from pathlib import Path
-from collections import defaultdict
+import concurrent.futures
+import json
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, Set, Tuple, List, Optional, Any
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlparse
+
+__version__ = "0.2.0"
+
+DEFAULT_INDEX_URL = "https://pypi.org/simple/"
+FALLBACK_INDEX_URLS = (
+    "https://pypi.python.org/simple/",
+    "https://mirrors.aliyun.com/pypi/simple/",
+    "https://pypi.tuna.tsinghua.edu.cn/simple/",
+)
+PIP_NETWORK_TIMEOUT = "15"
+PIP_RETRIES = "2"
+DOWNLOAD_TIMEOUT = 300
+SHUTDOWN_POLL_INTERVAL = 0.5
+SOURCE_FAILURE_THRESHOLD = 2
+ANY_VERSION = "any"
+GLOBAL_REPORT_NAME = "global_download_report.json"
+ALL_REQUIREMENTS_NAME = "all_requirements.txt"
+SUCCESS_REPORT_NAME = ".download_report.json"
+FAILURE_REPORT_NAME = ".error_report.json"
+RUNS_DIR_NAME = "runs"
+RUN_LOG_NAME = "run.log"
+RUN_REPORT_NAME = "report.txt"
+RUN_DOWNLOADED_NAME = "downloaded.txt"
+RUN_PROBLEMS_NAME = "problems.txt"
+ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
+
+REQUIREMENT_RE = re.compile(
+    r'^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)'
+    r'\s*(?:\[(?P<extras>[^\]]*)\])?'
+    r'\s*(?P<spec>.*)$'
+)
+SPECIFIER_RE = re.compile(r'^(==|!=|~=|>=|<=|>|<)\s*([A-Za-z0-9._*+!-]+)$')
+INLINE_COMMENT_RE = re.compile(r'\s+#.*$')
+RATE_LIMIT_MARKERS = ('429', 'too many requests', 'rate limit')
+PIP_NOISE_PREFIXES = ('WARNING: Retrying', 'WARNING: Connection')
+PARSE_OK = 'ok'
+PARSE_SKIP = 'skip'
+PARSE_INVALID = 'invalid'
+ERROR_SUMMARY_LIMIT = 200
+CONNECTIVITY_MARKERS = (
+    'connection refused',
+    'connection aborted',
+    'connection reset',
+    'could not connect',
+    'failed to establish a new connection',
+    'max retries exceeded',
+    'name resolution',
+    'network is unreachable',
+    'no route to host',
+    'proxy error',
+    'read timed out',
+    'timeout',
+    'tunnel connection failed',
+)
 
 
 class Colors:
@@ -36,31 +89,54 @@ class GracefulExiter:
         self.shutdown = False
         self.executor = None
         self.futures = []
+        self.processes: Set[subprocess.Popen] = set()
+        self.lock = threading.Lock()
         signal.signal(signal.SIGINT, self.exit_gracefully)
         signal.signal(signal.SIGTERM, self.exit_gracefully)
-    
+
     def exit_gracefully(self, signum, frame):
         if self.shutdown:
-            print_colored("\nForce exit...", Colors.FAIL)
+            print_colored("\nForce exit", Colors.FAIL)
             sys.exit(1)
-        
-        print_colored("\n\nShutdown requested. Stopping all downloads...", Colors.WARNING)
+
+        print_colored("\nShutdown requested, stopping downloads", Colors.WARNING)
         self.shutdown = True
-        
+
         if self.executor:
             self.executor.shutdown(wait=False, cancel_futures=True)
-        
+
         for future in self.futures:
             future.cancel()
-    
-    def is_shutdown_requested(self):
+
+        self.terminate_processes()
+
+    def is_shutdown_requested(self) -> bool:
         return self.shutdown
-    
+
     def set_executor(self, executor):
         self.executor = executor
-    
+
     def add_future(self, future):
         self.futures.append(future)
+
+    def register_process(self, process: subprocess.Popen) -> None:
+        with self.lock:
+            self.processes.add(process)
+
+    def unregister_process(self, process: subprocess.Popen) -> None:
+        with self.lock:
+            self.processes.discard(process)
+
+    def terminate_processes(self) -> None:
+        with self.lock:
+            running = list(self.processes)
+        for process in running:
+            if process.poll() is not None:
+                continue
+            try:
+                process.terminate()
+            except OSError:
+                pass
 
 
 def print_colored(message: str, color: str = '', end: str = '\n'):
@@ -69,25 +145,185 @@ def print_colored(message: str, color: str = '', end: str = '\n'):
 
 
 def print_success(message: str):
-    print_colored(f"✓ {message}", Colors.GREEN)
+    print_colored(f"OK {message}", Colors.GREEN)
 
 
 def print_info(message: str):
-    print_colored(f"ℹ {message}", Colors.CYAN)
+    print_colored(f"i {message}", Colors.CYAN)
 
 
 def print_warning(message: str):
-    print_colored(f"⚠ {message}", Colors.WARNING)
+    print_colored(f"! {message}", Colors.WARNING)
 
 
 def print_error(message: str):
-    print_colored(f"✗ {message}", Colors.FAIL)
+    print_colored(f"x {message}", Colors.FAIL)
 
 
 def print_header(message: str):
     print_colored(f"{'=' * 60}", Colors.BLUE)
     print_colored(f"{message}", Colors.BOLD + Colors.BLUE)
     print_colored(f"{'=' * 60}", Colors.BLUE)
+
+
+class RunLogger:
+    def __init__(self, path: Path):
+        self.path = path
+        self.stream = open(path, 'w', encoding='utf-8')
+        self.lock = threading.Lock()
+        self.original_stdout = sys.stdout
+        self.original_stderr = sys.stderr
+        self.attached = False
+
+    def attach(self) -> None:
+        sys.stdout = self
+        sys.stderr = self
+        self.attached = True
+
+    def detach(self) -> None:
+        if not self.attached:
+            return
+        sys.stdout = self.original_stdout
+        sys.stderr = self.original_stderr
+        self.attached = False
+        try:
+            self.stream.close()
+        except OSError:
+            pass
+
+    def write(self, data: str) -> int:
+        with self.lock:
+            try:
+                self.stream.write(ANSI_RE.sub('', data))
+                self.stream.flush()
+            except (OSError, ValueError):
+                pass
+            try:
+                self.original_stdout.write(data)
+                self.original_stdout.flush()
+            except (OSError, ValueError):
+                pass
+        return len(data)
+
+    def flush(self) -> None:
+        with self.lock:
+            for stream in (self.stream, self.original_stdout):
+                try:
+                    stream.flush()
+                except (OSError, ValueError):
+                    pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+def create_run_dir(target_base: Path) -> Path:
+    runs_root = target_base / RUNS_DIR_NAME
+    runs_root.mkdir(parents=True, exist_ok=True)
+
+    base_name = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+    candidate = runs_root / base_name
+    suffix = 1
+    while candidate.exists():
+        candidate = runs_root / f"{base_name}_{suffix}"
+        suffix += 1
+    candidate.mkdir(parents=True, exist_ok=False)
+    return candidate
+
+
+def format_duration(seconds: float) -> str:
+    total = int(seconds)
+    return f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+
+
+def summarize_metadata(all_metadata: Sequence[Dict]) -> Tuple[List[Tuple[str, str, Tuple[str, ...]]], List[Dict]]:
+    downloaded: List[Tuple[str, str, Tuple[str, ...]]] = []
+    problems: List[Dict] = []
+
+    for metadata in all_metadata:
+        name = str(metadata.get('package', ''))
+        version = str(metadata.get('version', ''))
+        extras = tuple(metadata.get('extras') or ())
+        label = 'latest' if version == ANY_VERSION else version
+
+        if metadata.get('success'):
+            downloaded.append((name, version, extras))
+        elif metadata.get('cancelled'):
+            problems.append({'status': 'cancelled', 'package': name, 'version': label, 'error': 'interrupted by user'})
+        elif metadata.get('rate_limited'):
+            problems.append({'status': 'rate limited', 'package': name, 'version': label, 'error': str(metadata.get('error') or '')})
+        else:
+            problems.append({'status': 'failed', 'package': name, 'version': label, 'error': str(metadata.get('error') or '')})
+
+    return downloaded, problems
+
+
+def write_lines(path: Path, lines: Sequence[str]) -> None:
+    try:
+        with open(path, 'w', encoding='utf-8') as handle:
+            for line in lines:
+                handle.write(f"{line}\n")
+    except OSError as exc:
+        print_warning(f"Failed to write {path}: {exc}")
+
+
+def write_run_artifacts(run_dir: Path, summary: Dict) -> None:
+    downloaded_lines = sorted(
+        {
+            format_requirement_line(name, set(extras), version)
+            for name, version, extras in summary.get('downloaded', [])
+        },
+        key=str.lower,
+    )
+
+    problem_entries = sorted(
+        summary.get('problems', []),
+        key=lambda item: (str(item.get('package', '')).lower(), str(item.get('version', ''))),
+    )
+    problem_lines = []
+    for item in problem_entries:
+        detail = f" - {item['error']}" if item.get('error') else ''
+        problem_lines.append(f"{item['status']}: {item['package']} ({item['version']}){detail}")
+
+    report_lines = [
+        'Smart Pip Collector run report',
+        '=' * 60,
+        f"Run directory: {run_dir}",
+        f"Started: {summary.get('started', '')}",
+        f"Finished: {summary.get('finished', '')}",
+        f"Elapsed time: {summary.get('elapsed', '')}",
+        f"Search directory: {summary.get('search_directory', '')}",
+        f"requirements.txt files: {summary.get('requirements_files', 0)}",
+        f"Unique packages: {summary.get('unique_packages', 0)}",
+        f"Version variants: {summary.get('variants', 0)}",
+        f"Download tasks: {summary.get('tasks', 0)}",
+        f"Already downloaded, skipped by resume: {summary.get('skipped', 0)}",
+        f"Downloaded in this run: {summary.get('downloaded_this_run', len(summary.get('downloaded', [])))}",
+        f"Interrupted by user: {'yes' if summary.get('interrupted') else 'no'}",
+        '',
+        'Download sources:',
+    ]
+    for position, description in enumerate(summary.get('sources', []), 1):
+        report_lines.append(f"  {position}. {description}")
+
+    report_lines.append('')
+    report_lines.append(f'DOWNLOADED WITHOUT ERRORS ({len(downloaded_lines)})')
+    report_lines.append('-' * 60)
+    report_lines.extend(downloaded_lines or ['none'])
+    report_lines.append('')
+    report_lines.append(f'PROBLEMS ({len(problem_lines)})')
+    report_lines.append('-' * 60)
+    report_lines.extend(problem_lines or ['none'])
+
+    write_lines(run_dir / RUN_REPORT_NAME, report_lines)
+    write_lines(run_dir / RUN_DOWNLOADED_NAME, downloaded_lines)
+    write_lines(run_dir / RUN_PROBLEMS_NAME, problem_lines)
+
+    print_info(f"Run artifacts: {run_dir}")
+    print_info(f"  {RUN_REPORT_NAME}: full summary, downloaded list first, problems below")
+    print_info(f"  {RUN_DOWNLOADED_NAME}: {len(downloaded_lines)} requirements without errors")
+    print_info(f"  {RUN_PROBLEMS_NAME}: {len(problem_lines)} entries with problems")
+    print_info(f"  {RUN_LOG_NAME}: console log of this run")
 
 
 class DownloadTracker:
@@ -97,7 +333,7 @@ class DownloadTracker:
         self.failed = 0
         self.cancelled = 0
         self.lock = threading.Lock()
-    
+
     def update(self, success: bool, cancelled: bool = False):
         with self.lock:
             self.completed += 1
@@ -105,59 +341,346 @@ class DownloadTracker:
                 self.cancelled += 1
             elif not success:
                 self.failed += 1
-    
+
     def get_progress_string(self) -> str:
         return f"[{self.completed}/{self.total}/{self.failed}]"
 
 
-def parse_requirement(line: str) -> Tuple[Optional[str], Optional[str]]:
-    line = line.strip()
+@dataclass
+class Dependency:
+    name: str
+    versions: Set[str] = field(default_factory=set)
+    extras: Set[str] = field(default_factory=set)
+    projects: List[str] = field(default_factory=list)
 
-    if not line or line.startswith('#'):
-        return None, None
 
-    if line.startswith('git+') or line.startswith('-e git+') or line.startswith('http'):
-        print_warning(f"Skipping a non-standard dependency: {line}")
-        return None, None
+@dataclass(frozen=True)
+class ParsedRequirement:
+    name: str
+    version: Optional[str] = None
+    extras: Tuple[str, ...] = ()
 
-    if '#' in line:
-        line = line[:line.index('#')].strip()
 
-    version_patterns = [
-        r'==([^<>=~!]+)',
-        r'>([^<>=~!]+)',
-        r'<([^<>=~!]+)',
-        r'>=([^<>=~!]+)',
-        r'<=([^<>=~!]+)',
-        r'~=([^<>=~!]+)',
-        r'!=([^<>=~!]+)'
-    ]
+@dataclass(frozen=True)
+class DownloadRequest:
+    name: str
+    version: str
+    extras: Tuple[str, ...]
+    destination: Path
 
-    package_name = line
+    @property
+    def label(self) -> str:
+        return "latest" if self.version == ANY_VERSION else self.version
+
+    @property
+    def specifier(self) -> str:
+        base = self.name
+        if self.extras:
+            base = f"{self.name}[{','.join(self.extras)}]"
+        if self.version == ANY_VERSION:
+            return base
+        return f"{base}=={self.version}"
+
+
+@dataclass
+class AdapterResult:
+    adapter: str
+    success: bool
+    files: List[str] = field(default_factory=list)
+    error: Optional[str] = None
+    raw_error: str = ''
+    rate_limited: bool = False
+    duration: float = 0.0
+
+
+class IndexAdapter(ABC):
+    kind = "index"
+
+    def __init__(self, name: str, location: str):
+        self.name = name
+        self.location = location
+
+    @abstractmethod
+    def build_command(self, request: DownloadRequest) -> List[str]:
+        raise NotImplementedError
+
+    def describe(self) -> str:
+        return f"{self.name} ({self.location})"
+
+    def fetch(self, request: DownloadRequest, timeout: int = DOWNLOAD_TIMEOUT,
+              exiter: Optional['GracefulExiter'] = None) -> AdapterResult:
+        started = time.monotonic()
+        try:
+            process = subprocess.Popen(
+                self.build_command(request),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as exc:
+            return AdapterResult(
+                adapter=self.name,
+                success=False,
+                error=str(exc)[:ERROR_SUMMARY_LIMIT],
+                raw_error=str(exc),
+                duration=time.monotonic() - started,
+            )
+
+        if exiter is not None:
+            exiter.register_process(process)
+
+        timed_out = False
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process.kill()
+            try:
+                stdout, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = '', ''
+        finally:
+            if exiter is not None:
+                exiter.unregister_process(process)
+
+        duration = time.monotonic() - started
+        try:
+            files = sorted(path.name for path in request.destination.iterdir() if path.is_file())
+        except OSError:
+            files = []
+
+        if timed_out:
+            return AdapterResult(
+                adapter=self.name,
+                success=False,
+                files=files,
+                error=f"timeout after {timeout}s",
+                raw_error=f"TimeoutExpired after {timeout}s",
+                duration=duration,
+            )
+
+        if process.returncode == 0:
+            return AdapterResult(adapter=self.name, success=True, files=files, duration=duration)
+
+        message = (stderr or '').strip() or (stdout or '').strip() or f"pip exited with code {process.returncode}"
+        return AdapterResult(
+            adapter=self.name,
+            success=False,
+            files=files,
+            error=summarize_error(message),
+            raw_error=message,
+            rate_limited=is_rate_limited(message),
+            duration=duration,
+        )
+
+
+class PipIndexAdapter(IndexAdapter):
+    kind = "index"
+
+    def build_command(self, request: DownloadRequest) -> List[str]:
+        return [
+            sys.executable, '-m', 'pip', 'download',
+            '--index-url', self.location,
+            '--no-deps',
+            '--disable-pip-version-check',
+            '--timeout', PIP_NETWORK_TIMEOUT,
+            '--retries', PIP_RETRIES,
+            '--dest', str(request.destination),
+            request.specifier,
+        ]
+
+
+class PipFindLinksAdapter(IndexAdapter):
+    kind = "local"
+
+    def build_command(self, request: DownloadRequest) -> List[str]:
+        return [
+            sys.executable, '-m', 'pip', 'download',
+            '--no-index',
+            '--find-links', self.location,
+            '--no-deps',
+            '--disable-pip-version-check',
+            '--dest', str(request.destination),
+            request.specifier,
+        ]
+
+
+class AdapterChain:
+    def __init__(self, adapters: Sequence[IndexAdapter], failure_threshold: int = SOURCE_FAILURE_THRESHOLD):
+        self.adapters: List[IndexAdapter] = list(adapters)
+        self.failure_threshold = failure_threshold
+        self.lock = threading.Lock()
+        self.consecutive_failures: Dict[str, int] = {}
+        self.disabled: Set[str] = set()
+
+    def __bool__(self) -> bool:
+        return bool(self.adapters)
+
+    def names(self) -> List[str]:
+        return [adapter.name for adapter in self.adapters]
+
+    def describe(self) -> List[str]:
+        return [adapter.describe() for adapter in self.adapters]
+
+    def active_adapters(self) -> List[IndexAdapter]:
+        with self.lock:
+            active = [adapter for adapter in self.adapters if adapter.name not in self.disabled]
+        return active or list(self.adapters)
+
+    def register(self, result: AdapterResult) -> None:
+        if result.success:
+            with self.lock:
+                self.consecutive_failures.pop(result.adapter, None)
+            return
+
+        if not is_connectivity_error(result.raw_error or result.error or ''):
+            return
+
+        disabled_now = False
+        with self.lock:
+            count = self.consecutive_failures.get(result.adapter, 0) + 1
+            self.consecutive_failures[result.adapter] = count
+            if count >= self.failure_threshold and result.adapter not in self.disabled:
+                self.disabled.add(result.adapter)
+                disabled_now = True
+
+        if disabled_now:
+            print_warning(
+                f"Source {result.adapter} disabled for this run after {count} network failures, "
+                f"remaining sources are used"
+            )
+
+    def fetch(self, request: DownloadRequest, timeout: int = DOWNLOAD_TIMEOUT,
+              exiter: Optional['GracefulExiter'] = None) -> Tuple[AdapterResult, List[AdapterResult]]:
+        attempts: List[AdapterResult] = []
+        for adapter in self.active_adapters():
+            if exiter is not None and exiter.is_shutdown_requested():
+                break
+            result = adapter.fetch(request, timeout, exiter)
+            self.register(result)
+            attempts.append(result)
+            if result.success:
+                return result, attempts
+        if not attempts:
+            return AdapterResult(adapter='none', success=False, error='no download sources configured'), attempts
+        return attempts[-1], attempts
+
+
+def is_rate_limited(error_message: str) -> bool:
+    error_lower = error_message.lower()
+    return any(marker in error_lower for marker in RATE_LIMIT_MARKERS)
+
+
+def is_connectivity_error(error_message: str) -> bool:
+    error_lower = error_message.lower()
+    return any(marker in error_lower for marker in CONNECTIVITY_MARKERS)
+
+
+def summarize_error(message: str, limit: int = ERROR_SUMMARY_LIMIT) -> str:
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
+    meaningful = [line for line in lines if not line.startswith(PIP_NOISE_PREFIXES)]
+    errors = [line for line in meaningful if line.startswith('ERROR:')]
+    candidate = errors[-1] if errors else (meaningful[-1] if meaningful else '')
+    if not candidate:
+        candidate = lines[-1] if lines else 'unknown error'
+    return candidate[:limit]
+
+
+def normalize_index_url(url: str) -> str:
+    stripped = url.strip()
+    if not stripped.endswith('/'):
+        stripped = f"{stripped}/"
+    return stripped
+
+
+def adapter_name_for(url: str) -> str:
+    netloc = urlparse(url).netloc
+    return netloc or url
+
+
+def build_chain(args) -> AdapterChain:
+    adapters: List[IndexAdapter] = []
+
+    if args.find_links:
+        local_dir = Path(args.find_links).expanduser().absolute()
+        adapters.append(PipFindLinksAdapter('find-links', str(local_dir)))
+
+    if args.offline:
+        if not adapters:
+            print_error("Offline mode requires --find-links DIR")
+            sys.exit(1)
+    elif args.index_url:
+        url = normalize_index_url(args.index_url)
+        adapters.append(PipIndexAdapter(adapter_name_for(url), url))
+    else:
+        adapters.append(PipIndexAdapter(adapter_name_for(DEFAULT_INDEX_URL), DEFAULT_INDEX_URL))
+        if not args.no_fallback:
+            for url in FALLBACK_INDEX_URLS:
+                adapters.append(PipIndexAdapter(adapter_name_for(url), url))
+
+    for raw_url in args.mirror or []:
+        url = normalize_index_url(raw_url)
+        adapters.append(PipIndexAdapter(adapter_name_for(url), url))
+
+    unique: List[IndexAdapter] = []
+    seen: Set[Tuple[str, str]] = set()
+    for adapter in adapters:
+        key = (adapter.kind, adapter.location)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(adapter)
+
+    return AdapterChain(unique)
+
+
+def parse_requirement(line: str) -> Tuple[str, Optional[ParsedRequirement]]:
+    stripped = INLINE_COMMENT_RE.sub('', line.strip()).strip()
+    if not stripped or stripped.startswith('#'):
+        return PARSE_SKIP, None
+    if stripped.startswith('git+') or stripped.startswith('http') or stripped.startswith('-e'):
+        print_warning(f"Skipping a non-standard dependency: {stripped}")
+        return PARSE_SKIP, None
+    if stripped.startswith('-'):
+        print_warning(f"Skipping option line: {stripped}")
+        return PARSE_SKIP, None
+
+    spec_part, _, marker = stripped.partition(';')
+    if marker.strip():
+        print_warning(f"Environment marker ignored: {';' + marker}")
+
+    match = REQUIREMENT_RE.match(spec_part.strip())
+    if not match:
+        return PARSE_INVALID, None
+
+    name = match.group('name')
+    extras_raw = match.group('extras') or ''
+    extras = tuple(sorted({extra.strip() for extra in extras_raw.split(',') if extra.strip()}))
+    spec = match.group('spec').strip()
+
+    if spec.startswith('@'):
+        print_warning(f"Skipping a direct URL dependency: {stripped}")
+        return PARSE_SKIP, None
+
     version = None
+    if spec:
+        spec_match = SPECIFIER_RE.match(spec.split(',')[0].strip())
+        if spec_match is None:
+            return PARSE_INVALID, None
+        version = spec_match.group(2).strip() or None
 
-    for pattern in version_patterns:
-        match = re.search(pattern, line)
-        if match:
-            package_name = re.split(r'[<>=~!]', line)[0].strip()
-            version = match.group(1).strip()
-            break
-
-    package_name = re.sub(r'[^a-zA-Z0-9\-_.]', '', package_name)
-
-    if not package_name:
-        return None, None
-
-    return package_name, version
+    return PARSE_OK, ParsedRequirement(name=name, version=version, extras=extras)
 
 
 def find_requirements_files(directory: str) -> List[str]:
     requirements_files = []
     directory_path = Path(directory)
 
-    print_info(f"Searching for requirements.txt files in {directory}...")
+    print_info(f"Searching for requirements.txt files in {directory}")
 
-    for path in directory_path.rglob('requirements.txt'):
+    for path in sorted(directory_path.rglob('requirements.txt')):
+        if any(part in {'.git', '.venv', 'venv', 'node_modules', '__pycache__'} for part in path.parts):
+            continue
         requirements_files.append(str(path))
         print_colored(f"  Found: {path}", Colors.CYAN)
 
@@ -165,423 +688,542 @@ def find_requirements_files(directory: str) -> List[str]:
 
 
 def get_project_name_from_path(file_path: str) -> str:
-    path = Path(file_path)
-    return path.parent.name
+    return Path(file_path).parent.name
 
 
-def collect_dependencies(requirements_files: List[str]) -> Dict[str, Tuple[Set[str], List[str]]]:
-    dependencies = defaultdict(lambda: (set(), []))
+def collect_dependencies(requirements_files: List[str]) -> Dict[str, Dependency]:
+    dependencies: Dict[str, Dependency] = {}
 
     for file_path in requirements_files:
         project_name = get_project_name_from_path(file_path)
-        print_info(f"Processing {file_path}...")
+        print_info(f"Processing {file_path}")
 
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                for line_num, line in enumerate(f, 1):
-                    package, version = parse_requirement(line)
+            with open(file_path, 'r', encoding='utf-8') as handle:
+                for line_num, line in enumerate(handle, 1):
+                    status, parsed = parse_requirement(line)
 
-                    if package:
-                        versions_set, projects_list = dependencies[package]
+                    if status == PARSE_SKIP or parsed is None:
+                        if status == PARSE_INVALID:
+                            print_warning(f"    Line {line_num}: '{line.strip()}' not recognized")
+                        continue
 
-                        if version:
-                            versions_set.add(version)
-                            print_colored(f"    Added {package}=={version}", Colors.GREEN)
-                        else:
-                            versions_set.add("any")
-                            print_colored(f"    Added {package} (no version)", Colors.WARNING)
+                    key = parsed.name.lower()
+                    dependency = dependencies.get(key)
+                    if dependency is None:
+                        dependency = Dependency(name=parsed.name)
+                        dependencies[key] = dependency
 
-                        if project_name not in projects_list:
-                            projects_list.append(project_name)
+                    if parsed.version:
+                        dependency.versions.add(parsed.version)
+                        print_colored(f"    Added {parsed.name}=={parsed.version}", Colors.GREEN)
+                    else:
+                        dependency.versions.add(ANY_VERSION)
+                        print_colored(f"    Added {parsed.name} (no version)", Colors.WARNING)
 
-                    elif line.strip() and not line.startswith('#'):
-                        print_warning(f"    Line {line_num}: '{line.strip()}' not recognized")
+                    dependency.extras.update(parsed.extras)
 
-        except Exception as e:
-            print_error(f"Error while reading {file_path}: {e}")
+                    if project_name not in dependency.projects:
+                        dependency.projects.append(project_name)
+
+        except OSError as exc:
+            print_error(f"Error while reading {file_path}: {exc}")
 
     return dependencies
 
 
 def get_optimal_workers() -> int:
+    cpu_count = os.cpu_count() or 4
+    workers = cpu_count * 2
+    print_info(f"Using {workers} threads (CPU: {cpu_count})")
+    return workers
+
+
+def write_report(path: Path, payload: Dict) -> None:
     try:
-        cpu_count = os.cpu_count() or 4
-        workers = cpu_count * 2
-        print_info(f"Using {workers} threads (CPU: {cpu_count})")
-        return workers
-    except Exception:
-        return 8
+        with open(path, 'w') as handle:
+            json.dump(payload, handle, indent=2)
+    except OSError as exc:
+        print_warning(f"Failed to write report {path}: {exc}")
 
 
-def is_rate_limited(error_message: str) -> bool:
-    rate_limit_patterns = [
-        '429',
-        'too many requests',
-        'rate limit'
-    ]
-    error_lower = error_message.lower()
-    return any(pattern in error_lower for pattern in rate_limit_patterns)
+def attempt_record(result: AdapterResult) -> Dict:
+    return {
+        'source': result.adapter,
+        'success': result.success,
+        'duration': round(result.duration, 3),
+        'rate_limited': result.rate_limited,
+        'error': result.error or '',
+    }
 
 
-def download_package(package_name: str, version: str, target_dir: Path, 
-                     source_projects: List[str], tracker: DownloadTracker,
-                     exiter: GracefulExiter) -> Tuple[bool, str, Dict[str, Any]]:
-    
-    metadata = {
-        'package': package_name,
+def download_package(dependency: Dependency, version: str, target_dir: Path,
+                     chain: AdapterChain, tracker: DownloadTracker,
+                     exiter: GracefulExiter, timeout: int) -> Tuple[bool, str, Dict]:
+    label = 'latest' if version == ANY_VERSION else version
+    metadata: Dict = {
+        'package': dependency.name,
         'version': version,
-        'source_projects': source_projects,
+        'source_projects': list(dependency.projects),
         'timestamp': datetime.now().isoformat(),
         'success': False,
-        'error': None,
+        'cancelled': False,
+        'rate_limited': False,
+        'source': None,
+        'attempts': [],
         'files': [],
-        'cancelled': False
+        'extras': tuple(sorted(dependency.extras)),
+        'error': None,
     }
-    
+
     if exiter.is_shutdown_requested():
         metadata['cancelled'] = True
         tracker.update(False, cancelled=True)
-        return False, f"Cancelled {package_name} ({version})", metadata
-    
+        return False, f"Cancelled {dependency.name} ({label})", metadata
+
     time.sleep(random.uniform(0.1, 0.3))
-    
+
     if exiter.is_shutdown_requested():
         metadata['cancelled'] = True
         tracker.update(False, cancelled=True)
-        return False, f"Cancelled {package_name} ({version})", metadata
-    
+        return False, f"Cancelled {dependency.name} ({label})", metadata
+
+    package_dir = target_dir / dependency.name.lower()
+    version_dir = package_dir if version == ANY_VERSION else package_dir / version
     try:
-        package_dir = target_dir / package_name
-        package_dir.mkdir(parents=True, exist_ok=True)
-
-        if version == "any":
-            cmd = [
-                sys.executable, '-m', 'pip', 'download',
-                '--dest', str(package_dir),
-                package_name,
-                '--no-deps'
-            ]
-            version_str = "latest"
-            version_dir = package_dir
-        else:
-            version_dir = package_dir / version
-            version_dir.mkdir(parents=True, exist_ok=True)
-
-            cmd = [
-                sys.executable, '-m', 'pip', 'download',
-                '--dest', str(version_dir),
-                f"{package_name}=={version}",
-                '--no-deps'
-            ]
-            version_str = version
-
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        
-        downloaded_files = list(version_dir.glob('*'))
-        metadata['files'] = [str(f.name) for f in downloaded_files]
-
-        if result.returncode == 0:
-            metadata['success'] = True
-            
-            report_data = {
-                'package': package_name,
-                'version': version,
-                'download_time': datetime.now().isoformat(),
-                'source_projects': source_projects,
-                'status': 'success',
-                'files': metadata['files']
-            }
-            report_path = version_dir / '.download_report.json'
-            with open(report_path, 'w') as f:
-                json.dump(report_data, f, indent=2)
-            
-            tracker.update(True)
-            return True, f"Downloaded successfully {package_name} ({version_str})", metadata
-        else:
-            error_msg = result.stderr.strip() or result.stdout.strip()
-            metadata['error'] = error_msg[:200]
-            
-            is_rate_limited_error = is_rate_limited(error_msg)
-            
-            report_data = {
-                'package': package_name,
-                'version': version,
-                'download_time': datetime.now().isoformat(),
-                'source_projects': source_projects,
-                'status': 'failed',
-                'error': error_msg[:200],
-                'rate_limited': is_rate_limited_error,
-                'files': metadata['files']
-            }
-            report_path = version_dir / '.error_report.json' if version != "any" else package_dir / '.error_report.json'
-            with open(report_path, 'w') as f:
-                json.dump(report_data, f, indent=2)
-            
-            tracker.update(False)
-            
-            if is_rate_limited_error:
-                return False, f"Rate limited for {package_name} ({version_str})", metadata
-            else:
-                return False, f"Download error {package_name} ({version_str}): {error_msg[:100]}", metadata
-
-    except subprocess.TimeoutExpired:
-        metadata['error'] = "Download timeout (300s)"
+        version_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        metadata['error'] = str(exc)
         tracker.update(False)
-        return False, f"Timeout downloading {package_name} ({version_str})", metadata
-    except concurrent.futures.CancelledError:
+        return False, f"Cannot create {version_dir}: {exc}", metadata
+
+    request = DownloadRequest(
+        name=dependency.name,
+        version=version,
+        extras=tuple(sorted(dependency.extras)),
+        destination=version_dir,
+    )
+
+    result, attempts = chain.fetch(request, timeout, exiter)
+    metadata['attempts'] = [attempt_record(item) for item in attempts]
+    metadata['files'] = result.files
+    metadata['rate_limited'] = any(item.rate_limited for item in attempts)
+
+    if result.success:
+        metadata['success'] = True
+        metadata['source'] = result.adapter
+        write_report(version_dir / SUCCESS_REPORT_NAME, {
+            'package': dependency.name,
+            'version': version,
+            'download_time': datetime.now().isoformat(),
+            'source': result.adapter,
+            'source_location': next((adapter.location for adapter in chain.adapters if adapter.name == result.adapter), None),
+            'source_projects': list(dependency.projects),
+            'status': 'success',
+            'files': result.files,
+            'attempts': metadata['attempts'],
+        })
+        tracker.update(True)
+        return True, f"Downloaded {dependency.name} ({label}) from {result.adapter}", metadata
+
+    metadata['error'] = result.error or 'unknown error'
+    write_report(version_dir / FAILURE_REPORT_NAME, {
+        'package': dependency.name,
+        'version': version,
+        'download_time': datetime.now().isoformat(),
+        'source_projects': list(dependency.projects),
+        'status': 'failed',
+        'error': metadata['error'],
+        'rate_limited': metadata['rate_limited'],
+        'files': result.files,
+        'attempts': metadata['attempts'],
+    })
+    tracker.update(False)
+
+    if exiter.is_shutdown_requested():
         metadata['cancelled'] = True
-        tracker.update(False, cancelled=True)
-        return False, f"Cancelled {package_name} ({version})", metadata
-    except Exception as e:
-        metadata['error'] = str(e)
-        tracker.update(False)
-        return False, f"Exception when downloading {package_name}: {str(e)}", metadata
+        return False, f"Cancelled {dependency.name} ({label})", metadata
+
+    if metadata['rate_limited']:
+        return False, f"Rate limited: {dependency.name} ({label})", metadata
+    return False, f"Download error {dependency.name} ({label}): {metadata['error'][:120]}", metadata
 
 
-def download_all_packages(dependencies: Dict[str, Tuple[Set[str], List[str]]], 
-                         target_dir: Path, max_workers: int, exiter: GracefulExiter):
-    
-    total_packages = sum(len(versions) for versions, _ in dependencies.values())
+def download_all_packages(tasks: Sequence[Tuple[Dependency, str]], target_dir: Path,
+                          max_workers: int, exiter: GracefulExiter,
+                          chain: AdapterChain, timeout: int, run_dir: Path):
     tracker = DownloadTracker()
-    tracker.total = total_packages
-    
-    all_metadata = []
-    failed_packages = []
-    rate_limited_packages = []
-    cancelled_packages = []
+    tracker.total = len(tasks)
 
-    print_info(f"Starting downloading {total_packages} packages to {target_dir}")
-    print_info(f"Using {max_workers} threads")
+    all_metadata: List[Dict] = []
+    failed_packages: List[str] = []
+    rate_limited_packages: List[str] = []
+    cancelled_packages: List[str] = []
 
-    download_tasks = []
-    for package_name, (versions, projects) in dependencies.items():
-        for version in versions:
-            download_tasks.append((package_name, version, projects))
+    print_info(f"Starting download of {len(tasks)} packages to {target_dir}")
+    print_info(f"Sources: {', '.join(chain.names())}")
 
-    random.shuffle(download_tasks)
+    randomized = list(tasks)
+    random.shuffle(randomized)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        exiter.set_executor(executor)
-        future_to_task = {}
-        
-        for package_name, version, projects in download_tasks:
-            if exiter.is_shutdown_requested():
-                break
-            future = executor.submit(download_package, package_name, version, target_dir, projects, tracker, exiter)
-            exiter.add_future(future)
-            future_to_task[future] = (package_name, version)
-
-        for future in concurrent.futures.as_completed(list(future_to_task.keys())):
-            if exiter.is_shutdown_requested():
-                for f in future_to_task:
-                    f.cancel()
-                break
-                
-            package_name, version = future_to_task[future]
-
-            try:
-                success, message, metadata = future.result(timeout=320)
-                all_metadata.append(metadata)
-
-                if metadata.get('cancelled', False):
-                    print_warning(f"{tracker.get_progress_string()} {message}")
-                    cancelled_packages.append(f"{package_name} ({version})")
-                elif success:
-                    print_success(f"{tracker.get_progress_string()} {message}")
-                else:
-                    print_error(f"{tracker.get_progress_string()} {message}")
-                    failed_packages.append(f"{package_name} ({version})")
-                    if metadata.get('rate_limited', False):
-                        rate_limited_packages.append(f"{package_name} ({version})")
-
-            except concurrent.futures.CancelledError:
-                print_warning(f"{tracker.get_progress_string()} Cancelled {package_name} ({version})")
-                cancelled_packages.append(f"{package_name} ({version})")
-                tracker.update(False, cancelled=True)
-            except Exception as e:
-                print_error(f"{tracker.get_progress_string()} Error while processing {package_name}: {str(e)}")
-                failed_packages.append(f"{package_name} ({version})")
-                tracker.update(False)
-    
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    exiter.set_executor(executor)
     try:
-        global_report = {
-            'timestamp': datetime.now().isoformat(),
-            'total_packages': total_packages,
-            'successful': total_packages - len(failed_packages) - len(cancelled_packages),
-            'failed': len(failed_packages),
-            'rate_limited': len(rate_limited_packages),
-            'cancelled': len(cancelled_packages),
-            'packages': all_metadata
-        }
-        report_path = target_dir / 'global_download_report.json'
-        with open(report_path, 'w') as f:
-            json.dump(global_report, f, indent=2)
-        print_success(f"Global report saved to {report_path}")
-    except Exception as e:
-        print_warning(f"Failed to save global report: {e}")
+        future_to_task = {}
 
-    return failed_packages, rate_limited_packages, cancelled_packages, all_metadata
+        for dependency, version in randomized:
+            if exiter.is_shutdown_requested():
+                break
+            future = executor.submit(
+                download_package, dependency, version, target_dir,
+                chain, tracker, exiter, timeout,
+            )
+            exiter.add_future(future)
+            future_to_task[future] = (dependency.name, version)
+
+        pending: Set[concurrent.futures.Future] = set(future_to_task)
+
+        while pending:
+            if exiter.is_shutdown_requested():
+                for future in pending:
+                    future.cancel()
+                break
+
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=SHUTDOWN_POLL_INTERVAL,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+
+            for future in done:
+                package_name, version = future_to_task[future]
+                label = 'latest' if version == ANY_VERSION else version
+
+                try:
+                    success, message, metadata = future.result()
+                    all_metadata.append(metadata)
+
+                    if metadata.get('cancelled', False):
+                        print_warning(f"{tracker.get_progress_string()} {message}")
+                        cancelled_packages.append(f"{package_name} ({label})")
+                    elif success:
+                        print_success(f"{tracker.get_progress_string()} {message}")
+                    else:
+                        print_error(f"{tracker.get_progress_string()} {message}")
+                        failed_packages.append(f"{package_name} ({label})")
+                        if metadata.get('rate_limited', False):
+                            rate_limited_packages.append(f"{package_name} ({label})")
+
+                except concurrent.futures.CancelledError:
+                    print_warning(f"{tracker.get_progress_string()} Cancelled {package_name} ({label})")
+                    cancelled_packages.append(f"{package_name} ({label})")
+                    tracker.update(False, cancelled=True)
+                except Exception as exc:
+                    print_error(f"{tracker.get_progress_string()} Error while processing {package_name}: {exc}")
+                    failed_packages.append(f"{package_name} ({label})")
+                    tracker.update(False)
+    finally:
+        executor.shutdown(wait=not exiter.is_shutdown_requested(), cancel_futures=True)
+
+    processed = {
+        (str(item.get('package', '')).lower(), str(item.get('version', '')))
+        for item in all_metadata
+    }
+    not_attempted: List[Dict] = [
+        {
+            'status': 'not attempted',
+            'package': dependency.name,
+            'version': 'latest' if version == ANY_VERSION else version,
+            'error': 'run stopped before the task was processed',
+        }
+        for dependency, version in tasks
+        if (dependency.name.lower(), version) not in processed
+    ]
+
+    global_report = {
+        'timestamp': datetime.now().isoformat(),
+        'run_directory': str(run_dir),
+        'sources': chain.describe(),
+        'total_packages': len(tasks),
+        'successful': len(tasks) - len(failed_packages) - len(cancelled_packages) - len(not_attempted),
+        'failed': len(failed_packages),
+        'rate_limited': len(rate_limited_packages),
+        'cancelled': len(cancelled_packages),
+        'not_attempted': len(not_attempted),
+        'packages': all_metadata,
+    }
+    report_path = run_dir / GLOBAL_REPORT_NAME
+    write_report(report_path, global_report)
+    print_success(f"Machine readable report saved to {report_path}")
+
+    return failed_packages, rate_limited_packages, cancelled_packages, all_metadata, not_attempted
+
+
+def completed_versions(target_dir: Path) -> Set[Tuple[str, str]]:
+    completed: Set[Tuple[str, str]] = set()
+    for report_path in target_dir.rglob(SUCCESS_REPORT_NAME):
+        try:
+            with open(report_path, 'r') as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if data.get('status') != 'success':
+            continue
+        package = str(data.get('package', '')).lower()
+        version = str(data.get('version', ''))
+        if package and version:
+            completed.add((package, version))
+    return completed
+
+
+def build_tasks(dependencies: Dict[str, Dependency], target_dir: Path,
+                resume: bool) -> Tuple[List[Tuple[Dependency, str]], List[Tuple[str, str, Tuple[str, ...]]]]:
+    completed = completed_versions(target_dir) if resume else set()
+    tasks: List[Tuple[Dependency, str]] = []
+    skipped: List[Tuple[str, str, Tuple[str, ...]]] = []
+
+    for dependency in dependencies.values():
+        for version in dependency.versions:
+            if (dependency.name.lower(), version) in completed:
+                skipped.append((dependency.name, version, tuple(sorted(dependency.extras))))
+                continue
+            tasks.append((dependency, version))
+
+    return tasks, skipped
+
+
+def format_requirement_line(name: str, extras: Set[str], version: str) -> str:
+    base = name
+    if extras:
+        base = f"{name}[{','.join(sorted(extras))}]"
+    if version == ANY_VERSION:
+        return base
+    return f"{base}=={version}"
+
+
+def write_all_requirements(target_base: Path, dependencies: Dict[str, Dependency]) -> None:
+    try:
+        all_req_path = target_base / ALL_REQUIREMENTS_NAME
+        with open(all_req_path, 'w') as handle:
+            for dependency in sorted(dependencies.values(), key=lambda item: item.name.lower()):
+                for version in sorted(dependency.versions):
+                    projects = ', '.join(dependency.projects)
+                    handle.write(f"{format_requirement_line(dependency.name, dependency.extras, version)}  # from projects: {projects}\n")
+        print_success(f"Combined requirements file written to {all_req_path}")
+    except OSError as exc:
+        print_warning(f"Failed to write combined requirements file: {exc}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description='Collect dependencies from requirements.txt files and download their archives.',
+    )
+    parser.add_argument('directory', help='directory to search for requirements.txt')
+    parser.add_argument('--output', '-o', help='directory for downloaded archives (default ~/pip_packages)')
+    parser.add_argument('--workers', '-w', type=int, help='number of download threads (default CPU x2)')
+    parser.add_argument('--resume', '-r', action='store_true', help='skip packages already downloaded successfully')
+    parser.add_argument('--index-url', '-i', help=f'primary package index; when set, no fallback sources are used (default {DEFAULT_INDEX_URL})')
+    parser.add_argument('--mirror', '-m', action='append', help='additional index URL tried after the primary one, repeatable')
+    parser.add_argument('--find-links', '-f', help='local directory with wheel files, tried first')
+    parser.add_argument('--no-fallback', action='store_true', help='disable the built-in mirror list')
+    parser.add_argument('--offline', action='store_true', help='use only --find-links, no network sources')
+    parser.add_argument('--timeout', type=int, default=DOWNLOAD_TIMEOUT, help=f'per package download timeout in seconds (default {DOWNLOAD_TIMEOUT})')
+    parser.add_argument('--version', action='version', version=f'smart-pip-collector {__version__}')
+    return parser
+
+
+def run_collection(args, exiter: GracefulExiter, target_base: Path,
+                   run_dir: Path, summary: Dict, start_time: float) -> None:
+    requirements_files = find_requirements_files(args.directory)
+    if not requirements_files:
+        print_error("No requirements.txt files found")
+        sys.exit(1)
+    summary['requirements_files'] = len(requirements_files)
+    print_success(f"{len(requirements_files)} requirements.txt files found")
+
+    dependencies = collect_dependencies(requirements_files)
+    if not dependencies:
+        print_error("No dependencies found")
+        sys.exit(1)
+
+    total_variants = sum(len(dependency.versions) for dependency in dependencies.values())
+    summary['unique_packages'] = len(dependencies)
+    summary['variants'] = total_variants
+    print_success(f"{len(dependencies)} unique packages collected ({total_variants} variants)")
+
+    print_info("Resolved packages:")
+    for dependency in sorted(dependencies.values(), key=lambda item: item.name.lower()):
+        print_colored(f"  {dependency.name}: [{', '.join(sorted(dependency.versions))}]", Colors.CYAN)
+
+    chain = build_chain(args)
+    if not chain:
+        print_error("No download sources configured")
+        sys.exit(1)
+    summary['sources'] = chain.describe()
+    print_info("Download sources in order:")
+    for position, description in enumerate(summary['sources'], 1):
+        print_colored(f"  {position}. {description}", Colors.CYAN)
+
+    max_workers = args.workers if args.workers else get_optimal_workers()
+
+    tasks, skipped = build_tasks(dependencies, target_base, args.resume)
+    summary['tasks'] = len(tasks)
+    summary['skipped'] = len(skipped)
+    if skipped:
+        print_info(f"Resume mode: {len(skipped)} packages already downloaded, skipped")
+
+    write_all_requirements(target_base, dependencies)
+
+    if not tasks:
+        print_success("Nothing to download")
+        summary['downloaded'] = list(skipped)
+        return
+
+    (failed_packages, rate_limited_packages, cancelled_packages,
+     all_metadata, not_attempted) = download_all_packages(
+        tasks, target_base, max_workers, exiter, chain, args.timeout, run_dir,
+    )
+
+    downloaded, problems = summarize_metadata(all_metadata)
+    summary['downloaded'] = list(skipped) + downloaded
+    summary['downloaded_this_run'] = len(downloaded)
+    summary['problems'] = problems + not_attempted
+
+    elapsed_time = time.time() - start_time
+
+    print_header("FINAL REPORT")
+    print_info(f"Elapsed time: {format_duration(elapsed_time)}")
+    print_success(f"Packages requested: {len(tasks)}")
+    print_success(f"Downloaded successfully in this run: {len(downloaded)} of {len(tasks)}")
+
+    if rate_limited_packages:
+        print_warning(f"Rate limited: {len(rate_limited_packages)}")
+    if cancelled_packages:
+        print_warning(f"Cancelled: {len(cancelled_packages)}")
+    if not_attempted:
+        print_warning(f"Not attempted: {len(not_attempted)}")
+    if failed_packages:
+        print_error(f"Failed: {len(failed_packages)}")
+
+    if cancelled_packages:
+        print_warning("Cancelled packages:")
+        for package in cancelled_packages[:5]:
+            print_colored(f"  - {package}", Colors.WARNING)
+        if len(cancelled_packages) > 5:
+            print_colored(f"  ... and {len(cancelled_packages) - 5} more", Colors.WARNING)
+
+    if rate_limited_packages:
+        print_warning("Rate limited packages, retry later with --resume:")
+        for package in rate_limited_packages[:5]:
+            print_colored(f"  - {package}", Colors.WARNING)
+        if len(rate_limited_packages) > 5:
+            print_colored(f"  ... and {len(rate_limited_packages) - 5} more", Colors.WARNING)
+
+    if failed_packages:
+        print_error(f"Failed packages ({len(failed_packages)}):")
+        for package in failed_packages[:10]:
+            print_colored(f"  - {package}", Colors.FAIL)
+        if len(failed_packages) > 10:
+            print_colored(f"  ... and {len(failed_packages) - 10} more, see the run report", Colors.FAIL)
+
+        if not exiter.is_shutdown_requested():
+            print_info("To retry failed packages, run:")
+            print_colored(
+                f"  {sys.argv[0]} {args.directory} --output {target_base} --resume",
+                Colors.CYAN,
+            )
+
+    if not_attempted:
+        print_warning(f"Packages not attempted ({len(not_attempted)}):")
+        for item in not_attempted[:5]:
+            print_colored(f"  - {item['package']} ({item['version']})", Colors.WARNING)
+        if len(not_attempted) > 5:
+            print_colored(f"  ... and {len(not_attempted) - 5} more", Colors.WARNING)
+
+    if len(downloaded) == len(tasks) and not exiter.is_shutdown_requested():
+        print_success("All packages downloaded successfully")
+
+    if exiter.is_shutdown_requested():
+        print_warning("Download interrupted by user, rerun with --resume to continue")
+
+    print_info(f"Archives are stored in: {target_base}")
+    print_info("Offline installation of the collected set:")
+    print_colored(
+        f"  python -m pip install --no-index --find-links {target_base} -r {target_base / ALL_REQUIREMENTS_NAME}",
+        Colors.GREEN,
+    )
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('directory', help='Search directory requirements.txt')
-    parser.add_argument('--output', '-o', help='Directory for saving archives (default ~/pip_packages)')
-    parser.add_argument('--workers', '-w', type=int, help='Number of threads to download')
-    parser.add_argument('--resume', '-r', action='store_true', help='Resume failed downloads from previous run')
-
+    parser = build_parser()
     args = parser.parse_args()
-
-    start_time = time.time()
-    exiter = GracefulExiter()
-
-    print_header("PIP DEPENDENCY COLLECTION SCRIPT")
-    print_info(f"Getting Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
     if not os.path.isdir(args.directory):
         print_error(f"The directory does not exist: {args.directory}")
         sys.exit(1)
 
-    if args.output:
-        target_base = Path(args.output).expanduser().absolute()
-    else:
-        target_base = Path.home() / 'pip_packages'
+    if args.workers is not None and args.workers < 1:
+        print_error(f"Invalid worker count: {args.workers}")
+        sys.exit(1)
 
+    if args.timeout < 1:
+        print_error(f"Invalid timeout: {args.timeout}")
+        sys.exit(1)
+
+    start_time = time.time()
+    exiter = GracefulExiter()
+
+    print_header("SMART PIP COLLECTOR")
+    print_info(f"Version: {__version__}")
+    print_info(f"Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    target_base = Path(args.output).expanduser().absolute() if args.output else Path.home() / 'pip_packages'
     print_info(f"Target directory: {target_base}")
 
-    existing_failed = []
-    if args.resume and target_base.exists():
-        report_path = target_base / 'global_download_report.json'
-        if report_path.exists():
-            try:
-                with open(report_path, 'r') as f:
-                    old_report = json.load(f)
-                for pkg in old_report.get('packages', []):
-                    if not pkg.get('success', False) and not pkg.get('cancelled', False):
-                        existing_failed.append(f"{pkg['package']} ({pkg['version']})")
-                print_info(f"Found {len(existing_failed)} failed packages from previous run")
-            except:
-                pass
-
-    requirements_files = find_requirements_files(args.directory)
-
-    if not requirements_files:
-        print_error("No requirements.txt files found")
+    try:
+        target_base.mkdir(parents=True, exist_ok=True)
+        run_dir = create_run_dir(target_base)
+    except OSError as exc:
+        print_error(f"Failed to create directory {target_base}: {exc}")
         sys.exit(1)
 
-    print_success(f"{len(requirements_files)} requirements.txt files found")
+    logger = RunLogger(run_dir / RUN_LOG_NAME)
+    logger.attach()
 
-    dependencies = collect_dependencies(requirements_files)
-
-    total_packages = sum(len(versions) for versions, _ in dependencies.values())
-    print_success(f"{len(dependencies)} unique packages collected ({total_packages} variants)")
-
-    if not dependencies:
-        print_error("No dependencies found")
-        sys.exit(1)
-
-    print_info("Found packages:")
-    for package_name, (versions, _) in sorted(dependencies.items()):
-        versions_str = ', '.join(sorted(versions))
-        print_colored(f"  {package_name}: [{versions_str}]", Colors.CYAN)
+    summary: Dict = {
+        'run_directory': str(run_dir),
+        'started': datetime.now().isoformat(timespec='seconds'),
+        'search_directory': str(Path(args.directory).expanduser().absolute()),
+        'sources': [],
+        'requirements_files': 0,
+        'unique_packages': 0,
+        'variants': 0,
+        'tasks': 0,
+        'skipped': 0,
+        'downloaded': [],
+        'problems': [],
+        'interrupted': False,
+    }
 
     try:
-        if target_base.exists():
-            print_warning(f"Directory {target_base} already exists")
-        else:
-            target_base.mkdir(parents=True)
-            print_success(f"Directory created {target_base}")
-    except Exception as e:
-        print_error(f"Failed to create directory{target_base}: {e}")
-        sys.exit(1)
-
-    if args.workers:
-        max_workers = args.workers
-        print_info(f"We use the specified number of threads: {max_workers}")
-    else:
-        max_workers = get_optimal_workers()
-    
-    if args.resume and existing_failed:
-        print_info("Resume mode: will retry failed packages")
-
-    failed_packages, rate_limited_packages, cancelled_packages, all_metadata = download_all_packages(dependencies, target_base, max_workers, exiter)
-
-    elapsed_time = time.time() - start_time
-    hours = int(elapsed_time // 3600)
-    minutes = int((elapsed_time % 3600) // 60)
-    seconds = int(elapsed_time % 60)
-
-    print_header("FINAL REPORT")
-    print_info(f"Lead time: {hours:02d}:{minutes:02d}:{seconds:02d}")
-    
-    successful = total_packages - len(failed_packages) - len(cancelled_packages)
-    print_success(f"Total packages to download: {total_packages}")
-    print_success(f"Downloaded successfully: {successful}")
-    
-    if rate_limited_packages:
-        print_warning(f"Rate limited: {len(rate_limited_packages)}")
-    if cancelled_packages:
-        print_warning(f"Cancelled: {len(cancelled_packages)}")
-    if failed_packages:
-        print_error(f"Failed downloads: {len(failed_packages)}")
-
-    if cancelled_packages:
-        print_warning("Cancelled packages:")
-        for pkg in cancelled_packages[:5]:
-            print_colored(f"  - {pkg}", Colors.WARNING)
-        if len(cancelled_packages) > 5:
-            print_colored(f"  ... and {len(cancelled_packages) - 5} more", Colors.WARNING)
-
-    if rate_limited_packages:
-        print_warning("Rate limited packages (try again later with --resume):")
-        for pkg in rate_limited_packages[:5]:
-            print_colored(f"  - {pkg}", Colors.WARNING)
-        if len(rate_limited_packages) > 5:
-            print_colored(f"  ... and {len(rate_limited_packages) - 5} more", Colors.WARNING)
-
-    if failed_packages:
-        print_error(f"Failed to download ({len(failed_packages)}):")
-        for pkg in failed_packages[:10]:
-            print_colored(f"  - {pkg}", Colors.FAIL)
-        if len(failed_packages) > 10:
-            print_colored(f"  ... and {len(failed_packages) - 10} more (see global report)", Colors.FAIL)
-        
-        if not exiter.is_shutdown_requested():
-            print_info("\nTo resume failed downloads, run:")
-            print_colored(f"  {sys.argv[0]} {args.directory} --output {target_base} --resume", Colors.CYAN)
-    else:
-        print_success("All packages downloaded successfully!")
-
-    if exiter.is_shutdown_requested():
-        print_warning("\nDownload was interrupted by user")
-        print_info("To resume cancelled downloads, run with --resume")
-
-    print_info(f"Packages are saved in: {target_base}")
-    print_info(f"To install all packages, run:")
-    print_colored(f"  pip install --no-index --find-links={target_base} -r <(cat {target_base}/all_requirements.txt)", Colors.GREEN)
-
-    try:
-        all_req_path = target_base / 'all_requirements.txt'
-        with open(all_req_path, 'w') as f:
-            for package_name, (versions, projects) in sorted(dependencies.items()):
-                for version in sorted(versions):
-                    if version == "any":
-                        f.write(f"{package_name}  # from projects: {', '.join(projects)}\n")
-                    else:
-                        f.write(f"{package_name}=={version}  # from projects: {', '.join(projects)}\n")
-        print_success(f"A common dependency file has been created: {all_req_path}")
-    except Exception as e:
-        print_warning(f"Failed to create shared dependency file: {e}")
+        print_info(f"Run directory: {run_dir}")
+        run_collection(args, exiter, target_base, run_dir, summary, start_time)
+    finally:
+        summary['finished'] = datetime.now().isoformat(timespec='seconds')
+        summary['elapsed'] = format_duration(time.time() - start_time)
+        summary['interrupted'] = exiter.is_shutdown_requested()
+        write_run_artifacts(run_dir, summary)
+        logger.detach()
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print_warning("\nUser interruption")
+        print_warning("\nInterrupted by user")
         sys.exit(0)
-    except Exception as e:
-        print_error(f"Unhandled error: {e}")
+    except Exception as exc:
+        print_error(f"Unhandled error: {exc}")
         import traceback
         traceback.print_exc()
         sys.exit(1)
