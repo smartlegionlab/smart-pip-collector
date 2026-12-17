@@ -1,15 +1,20 @@
 """Collects dependencies from requirements.txt files and downloads their archives for offline installation."""
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
+import zipfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -33,10 +38,14 @@ SOURCE_FAILURE_THRESHOLD = 2
 ANY_VERSION = "any"
 GLOBAL_REPORT_NAME = "global_download_report.json"
 ALL_REQUIREMENTS_NAME = "all_requirements.txt"
-SUCCESS_REPORT_NAME = ".download_report.json"
-FAILURE_REPORT_NAME = ".error_report.json"
 STORAGE_DIR_NAME = "smart-pip-collector"
 PACKAGES_DIR_NAME = "packages"
+RUNS_DIR_NAME = "runs"
+CACHE_INDEX_NAME = "cache_index.json"
+CACHE_INDEX_VERSION = 1
+CACHE_SOURCE_NAME = "cache"
+STAGING_PREFIX = "staging-"
+ARCHIVE_SUFFIXES = ('.whl', '.zip', '.tar.gz', '.tgz', '.tar.bz2', '.tar.xz', '.egg')
 RUN_LOG_NAME = "run.log"
 RUN_REPORT_NAME = "report.txt"
 RUN_DOWNLOADED_NAME = "downloaded.txt"
@@ -225,14 +234,14 @@ def run_label_for(directory: str) -> str:
 
 
 def create_run_dir(storage_root: Path, label: str) -> Path:
-    packages_root = storage_root / PACKAGES_DIR_NAME
-    packages_root.mkdir(parents=True, exist_ok=True)
+    runs_root = storage_root / RUNS_DIR_NAME
+    runs_root.mkdir(parents=True, exist_ok=True)
 
     base_name = f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_{label}"
-    candidate = packages_root / base_name
+    candidate = runs_root / base_name
     suffix = 1
     while candidate.exists():
-        candidate = packages_root / f"{base_name}_{suffix}"
+        candidate = runs_root / f"{base_name}_{suffix}"
         suffix += 1
     candidate.mkdir(parents=True, exist_ok=False)
     return candidate
@@ -269,7 +278,7 @@ def count_sources(all_metadata: Sequence[Dict]) -> Dict[str, int]:
     usage: Dict[str, int] = {}
     for metadata in all_metadata:
         source = metadata.get('source')
-        if not source or not metadata.get('success'):
+        if not source or not metadata.get('success') or source == CACHE_SOURCE_NAME:
             continue
         usage[str(source)] = usage.get(str(source), 0) + 1
     return dict(sorted(usage.items(), key=lambda item: (-item[1], item[0])))
@@ -316,8 +325,8 @@ def write_run_artifacts(run_dir: Path, summary: Dict) -> None:
         f"Unique packages: {summary.get('unique_packages', 0)}",
         f"Version variants: {summary.get('variants', 0)}",
         f"Download tasks: {summary.get('tasks', 0)}",
-        f"Already downloaded, skipped by resume: {summary.get('skipped', 0)}",
-        f"Downloaded in this run: {summary.get('downloaded_this_run', len(summary.get('downloaded', [])))}",
+        f"Reused from cache: {summary.get('reused', 0)}",
+        f"Downloaded in this run: {summary.get('downloaded_this_run', 0)}",
         f"Interrupted by user: {'yes' if summary.get('interrupted') else 'no'}",
         '',
         'Download sources:',
@@ -820,6 +829,192 @@ def write_report(path: Path, payload: Dict) -> None:
         print_warning(f"Failed to write report {path}: {exc}")
 
 
+def normalize_package_name(name: str) -> str:
+    return re.sub(r'[-_.]+', '-', name.strip().lower())
+
+
+def parse_archive_filename(filename: str) -> Optional[Tuple[str, str]]:
+    lower = filename.lower()
+    if lower.endswith('.whl'):
+        parts = filename.split('-')
+        if len(parts) < 5:
+            return None
+        return normalize_package_name(parts[0]), parts[1]
+
+    if lower.endswith('.egg'):
+        return None
+
+    for suffix in ('.tar.gz', '.tar.bz2', '.tar.xz', '.tgz', '.zip'):
+        if not lower.endswith(suffix):
+            continue
+        stem = filename[: -len(suffix)]
+        if '-' not in stem:
+            return None
+        distribution, _, version = stem.rpartition('-')
+        if not distribution or not version:
+            return None
+        return normalize_package_name(distribution), version
+
+    return None
+
+
+def sha256_of(path: Path) -> Optional[str]:
+    digest = hashlib.sha256()
+    try:
+        with open(path, 'rb') as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def archive_is_intact(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+    except OSError:
+        return False
+
+    lower = path.name.lower()
+    if lower.endswith(('.whl', '.zip', '.egg')):
+        if not zipfile.is_zipfile(path):
+            return False
+        try:
+            with zipfile.ZipFile(path) as archive:
+                return bool(archive.namelist())
+        except (zipfile.BadZipFile, OSError):
+            return False
+
+    if lower.endswith(('.tar.gz', '.tgz', '.tar.bz2', '.tar.xz')):
+        try:
+            with tarfile.open(path) as archive:
+                archive.next()
+            return True
+        except (tarfile.TarError, OSError):
+            return False
+
+    return True
+
+
+class ArchiveCache:
+    def __init__(self, root: Path, verify: bool = True):
+        self.root = root
+        self.verify = verify
+        self.index_path = root / CACHE_INDEX_NAME
+        self.lock = threading.Lock()
+        self.entries: Dict[str, Dict] = self.load_index()
+        root.mkdir(parents=True, exist_ok=True)
+
+    def load_index(self) -> Dict[str, Dict]:
+        try:
+            with open(self.index_path, 'r') as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError):
+            return {}
+        files = payload.get('files')
+        return files if isinstance(files, dict) else {}
+
+    def save_index(self) -> None:
+        payload = {'version': CACHE_INDEX_VERSION, 'files': self.entries}
+        try:
+            temporary = self.index_path.with_suffix('.tmp')
+            with open(temporary, 'w') as handle:
+                json.dump(payload, handle, indent=2, sort_keys=True)
+            temporary.replace(self.index_path)
+        except OSError as exc:
+            print_warning(f"Failed to update the cache index: {exc}")
+
+    def register(self, path: Path, package: str, version: str, source: str) -> None:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
+        digest = sha256_of(path)
+        with self.lock:
+            self.entries[path.name] = {
+                'package': normalize_package_name(package),
+                'version': version,
+                'size': size,
+                'sha256': digest,
+                'source': source,
+                'added': datetime.now().isoformat(timespec='seconds'),
+            }
+        self.save_index()
+
+    def drop(self, filename: str) -> None:
+        with self.lock:
+            removed = self.entries.pop(filename, None)
+        if removed is not None:
+            self.save_index()
+
+    def invalidate(self, path: Path) -> None:
+        print_warning(f"Cached archive is damaged, removing: {path.name}")
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        self.drop(path.name)
+
+    def is_usable(self, path: Path) -> bool:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return False
+        if size == 0:
+            return False
+
+        entry = self.entries.get(path.name) or {}
+        recorded_size = entry.get('size')
+        if recorded_size is not None and recorded_size != size:
+            return False
+
+        if not archive_is_intact(path):
+            return False
+
+        if not self.verify:
+            return True
+
+        recorded_digest = entry.get('sha256')
+        if not recorded_digest:
+            return True
+
+        actual = sha256_of(path)
+        return actual is not None and actual == recorded_digest
+
+    def lookup(self, package: str, version: str) -> List[Path]:
+        wanted_name = normalize_package_name(package)
+        found: List[Path] = []
+
+        try:
+            candidates = sorted(
+                path for path in self.root.iterdir()
+                if path.is_file() and path.name != CACHE_INDEX_NAME
+            )
+        except OSError:
+            return found
+
+        for path in candidates:
+            parsed = parse_archive_filename(path.name)
+            if parsed is None:
+                continue
+            parsed_name, parsed_version = parsed
+            if parsed_name != wanted_name:
+                continue
+            if version != ANY_VERSION and parsed_version != version:
+                continue
+
+            if not self.is_usable(path):
+                self.invalidate(path)
+                continue
+
+            if path.name not in self.entries:
+                self.register(path, parsed_name, parsed_version, 'external')
+            found.append(path)
+
+        return found
+
+
 def attempt_record(result: AdapterResult) -> Dict:
     return {
         'source': result.adapter,
@@ -830,9 +1025,10 @@ def attempt_record(result: AdapterResult) -> Dict:
     }
 
 
-def download_package(dependency: Dependency, version: str, target_dir: Path,
+def download_package(dependency: Dependency, version: str, cache: ArchiveCache,
                      chain: AdapterChain, tracker: DownloadTracker,
-                     exiter: GracefulExiter, timeout: int) -> Tuple[bool, str, Dict]:
+                     exiter: GracefulExiter, timeout: int,
+                     refresh: bool) -> Tuple[bool, str, Dict]:
     label = 'latest' if version == ANY_VERSION else version
     metadata: Dict = {
         'package': dependency.name,
@@ -840,6 +1036,7 @@ def download_package(dependency: Dependency, version: str, target_dir: Path,
         'source_projects': list(dependency.projects),
         'timestamp': datetime.now().isoformat(),
         'success': False,
+        'cached': False,
         'cancelled': False,
         'rate_limited': False,
         'source': None,
@@ -854,6 +1051,18 @@ def download_package(dependency: Dependency, version: str, target_dir: Path,
         tracker.update(False, cancelled=True)
         return False, f"Cancelled {dependency.name} ({label})", metadata
 
+    if not refresh:
+        cached_files = cache.lookup(dependency.name, version)
+        if cached_files:
+            metadata.update({
+                'success': True,
+                'cached': True,
+                'source': CACHE_SOURCE_NAME,
+                'files': [path.name for path in cached_files],
+            })
+            tracker.update(True)
+            return True, f"Reused {dependency.name} ({label}) from cache", metadata
+
     time.sleep(random.uniform(0.1, 0.3))
 
     if exiter.is_shutdown_requested():
@@ -861,70 +1070,91 @@ def download_package(dependency: Dependency, version: str, target_dir: Path,
         tracker.update(False, cancelled=True)
         return False, f"Cancelled {dependency.name} ({label})", metadata
 
-    package_dir = target_dir / dependency.name.lower()
-    version_dir = package_dir if version == ANY_VERSION else package_dir / version
     try:
-        version_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{STAGING_PREFIX}{dependency.name.lower()}-", dir=str(cache.root)))
     except OSError as exc:
         metadata['error'] = str(exc)
         tracker.update(False)
-        return False, f"Cannot create {version_dir}: {exc}", metadata
+        return False, f"Cannot create a staging directory in the cache: {exc}", metadata
 
     request = DownloadRequest(
         name=dependency.name,
         version=version,
         extras=tuple(sorted(dependency.extras)),
-        destination=version_dir,
+        destination=staging,
     )
 
-    result, attempts = chain.fetch(request, timeout, exiter)
-    metadata['attempts'] = [attempt_record(item) for item in attempts]
-    metadata['files'] = result.files
-    metadata['rate_limited'] = any(item.rate_limited for item in attempts)
+    try:
+        result, attempts = chain.fetch(request, timeout, exiter)
+        metadata['attempts'] = [attempt_record(item) for item in attempts]
+        metadata['rate_limited'] = any(item.rate_limited for item in attempts)
 
-    if result.success:
-        metadata['success'] = True
-        metadata['source'] = result.adapter
-        write_report(version_dir / SUCCESS_REPORT_NAME, {
-            'package': dependency.name,
-            'version': version,
-            'download_time': datetime.now().isoformat(),
-            'source': result.adapter,
-            'source_location': next((adapter.location for adapter in chain.adapters if adapter.name == result.adapter), None),
-            'source_projects': list(dependency.projects),
-            'status': 'success',
-            'files': result.files,
-            'attempts': metadata['attempts'],
-        })
-        tracker.update(True)
-        return True, f"Downloaded {dependency.name} ({label}) from {result.adapter}", metadata
+        staged = sorted(path for path in staging.iterdir() if path.is_file()) if staging.is_dir() else []
 
-    metadata['error'] = result.error or 'unknown error'
-    write_report(version_dir / FAILURE_REPORT_NAME, {
-        'package': dependency.name,
-        'version': version,
-        'download_time': datetime.now().isoformat(),
-        'source_projects': list(dependency.projects),
-        'status': 'failed',
-        'error': metadata['error'],
-        'rate_limited': metadata['rate_limited'],
-        'files': result.files,
-        'attempts': metadata['attempts'],
-    })
-    tracker.update(False)
+        if result.success and staged:
+            stored: List[Path] = []
+            for path in staged:
+                target = cache.root / path.name
+                try:
+                    if target.exists():
+                        target.unlink()
+                    shutil.move(str(path), str(target))
+                except OSError as exc:
+                    metadata['error'] = str(exc)
+                    continue
+                parsed = parse_archive_filename(target.name)
+                archive_version = parsed[1] if parsed else version
+                cache.register(target, dependency.name, archive_version, result.adapter)
+                stored.append(target)
+
+            if stored:
+                metadata.update({
+                    'success': True,
+                    'source': result.adapter,
+                    'files': [path.name for path in stored],
+                })
+                tracker.update(True)
+                return True, f"Downloaded {dependency.name} ({label}) from {result.adapter}", metadata
+
+            tracker.update(False)
+            return False, f"Cannot store {dependency.name} ({label}) in the cache: {metadata['error']}", metadata
+
+        if result.success:
+            existing = cache.lookup(dependency.name, version)
+            if existing:
+                metadata.update({
+                    'success': True,
+                    'cached': True,
+                    'source': CACHE_SOURCE_NAME,
+                    'files': [path.name for path in existing],
+                })
+                tracker.update(True)
+                return True, f"Reused {dependency.name} ({label}) from cache", metadata
+
+            metadata['error'] = 'pip reported success but no archive appeared in the staging directory'
+            tracker.update(False)
+            return False, f"No archive produced for {dependency.name} ({label})", metadata
+
+        metadata['error'] = result.error or 'unknown error'
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
     if exiter.is_shutdown_requested():
         metadata['cancelled'] = True
+        tracker.update(False, cancelled=True)
         return False, f"Cancelled {dependency.name} ({label})", metadata
+
+    tracker.update(False)
 
     if metadata['rate_limited']:
         return False, f"Rate limited: {dependency.name} ({label})", metadata
     return False, f"Download error {dependency.name} ({label}): {metadata['error'][:120]}", metadata
 
 
-def download_all_packages(tasks: Sequence[Tuple[Dependency, str]], target_dir: Path,
+def download_all_packages(tasks: Sequence[Tuple[Dependency, str]], cache: ArchiveCache,
                           max_workers: int, exiter: GracefulExiter,
-                          chain: AdapterChain, timeout: int, run_dir: Path):
+                          chain: AdapterChain, timeout: int, run_dir: Path,
+                          refresh: bool):
     tracker = DownloadTracker()
     tracker.total = len(tasks)
 
@@ -933,7 +1163,7 @@ def download_all_packages(tasks: Sequence[Tuple[Dependency, str]], target_dir: P
     rate_limited_packages: List[str] = []
     cancelled_packages: List[str] = []
 
-    print_info(f"Starting download of {len(tasks)} packages to {target_dir}")
+    print_info(f"Starting download of {len(tasks)} packages into the shared cache {cache.root}")
     print_info(f"Sources: {', '.join(chain.names())}")
 
     randomized = list(tasks)
@@ -948,8 +1178,8 @@ def download_all_packages(tasks: Sequence[Tuple[Dependency, str]], target_dir: P
             if exiter.is_shutdown_requested():
                 break
             future = executor.submit(
-                download_package, dependency, version, target_dir,
-                chain, tracker, exiter, timeout,
+                download_package, dependency, version, cache,
+                chain, tracker, exiter, timeout, refresh,
             )
             exiter.add_future(future)
             future_to_task[future] = (dependency.name, version)
@@ -1032,45 +1262,6 @@ def download_all_packages(tasks: Sequence[Tuple[Dependency, str]], target_dir: P
     return failed_packages, rate_limited_packages, cancelled_packages, all_metadata, not_attempted
 
 
-def completed_versions(storage_root: Path) -> Set[Tuple[str, str]]:
-    completed: Set[Tuple[str, str]] = set()
-
-    packages_root = storage_root / PACKAGES_DIR_NAME
-    search_root = packages_root if packages_root.is_dir() else storage_root
-    if not search_root.is_dir():
-        return completed
-
-    for report_path in search_root.rglob(SUCCESS_REPORT_NAME):
-        try:
-            with open(report_path, 'r') as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            continue
-        if data.get('status') != 'success':
-            continue
-        package = str(data.get('package', '')).lower()
-        version = str(data.get('version', ''))
-        if package and version:
-            completed.add((package, version))
-    return completed
-
-
-def build_tasks(dependencies: Dict[str, Dependency], storage_root: Path,
-                resume: bool) -> Tuple[List[Tuple[Dependency, str]], List[Tuple[str, str, Tuple[str, ...]]]]:
-    completed = completed_versions(storage_root) if resume else set()
-    tasks: List[Tuple[Dependency, str]] = []
-    skipped: List[Tuple[str, str, Tuple[str, ...]]] = []
-
-    for dependency in dependencies.values():
-        for version in dependency.versions:
-            if (dependency.name.lower(), version) in completed:
-                skipped.append((dependency.name, version, tuple(sorted(dependency.extras))))
-                continue
-            tasks.append((dependency, version))
-
-    return tasks, skipped
-
-
 def format_requirement_line(name: str, extras: Set[str], version: str) -> str:
     base = name
     if extras:
@@ -1100,7 +1291,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('directory', help='directory to search for requirements.txt')
     parser.add_argument('--output', '-o', help=f'storage root (default ~/{STORAGE_DIR_NAME})')
     parser.add_argument('--workers', '-w', type=int, help='number of download threads (default CPU x2)')
-    parser.add_argument('--resume', '-r', action='store_true', help='skip packages already downloaded successfully')
+    parser.add_argument('--refresh', action='store_true', help='ignore the cache and download every package again')
+    parser.add_argument('--no-verify', action='store_true', help='check only file size of cached archives, skip sha256 and integrity checks')
+    parser.add_argument('--resume', '-r', action='store_true', help='deprecated, the archive cache is reused automatically')
     parser.add_argument('--index-url', '-i', help=f'primary package index; when set, no fallback sources are used (default {DEFAULT_INDEX_URL})')
     parser.add_argument('--mirror', '-m', action='append', help='additional index URL tried after the primary one, repeatable')
     parser.add_argument('--find-links', '-f', action='append', help='local directory with wheel files, tried first, repeatable')
@@ -1143,29 +1336,28 @@ def run_collection(args, exiter: GracefulExiter, storage_root: Path,
     for position, description in enumerate(summary['sources'], 1):
         print_colored(f"  {position}. {description}", Colors.CYAN)
 
+    if args.resume:
+        print_info("--resume is deprecated: cached archives are reused automatically")
+
     max_workers = args.workers if args.workers else get_optimal_workers()
 
-    tasks, skipped = build_tasks(dependencies, storage_root, args.resume)
+    tasks = [(dependency, version) for dependency in dependencies.values() for version in dependency.versions]
     summary['tasks'] = len(tasks)
-    summary['skipped'] = len(skipped)
-    if skipped:
-        print_info(f"Resume mode: {len(skipped)} packages already downloaded, skipped")
 
     write_all_requirements(run_dir, dependencies)
 
-    if not tasks:
-        print_success("Nothing to download")
-        summary['downloaded'] = list(skipped)
-        return
+    cache = ArchiveCache(storage_root / PACKAGES_DIR_NAME, verify=not args.no_verify)
+    print_info(f"Archive cache: {cache.root} ({'verified' if cache.verify else 'existence check only'})")
 
     (failed_packages, rate_limited_packages, cancelled_packages,
      all_metadata, not_attempted) = download_all_packages(
-        tasks, run_dir, max_workers, exiter, chain, args.timeout, run_dir,
+        tasks, cache, max_workers, exiter, chain, args.timeout, run_dir, args.refresh,
     )
 
     downloaded, problems = summarize_metadata(all_metadata)
-    summary['downloaded'] = list(skipped) + downloaded
-    summary['downloaded_this_run'] = len(downloaded)
+    summary['downloaded'] = downloaded
+    summary['reused'] = sum(1 for item in all_metadata if item.get('cached'))
+    summary['downloaded_this_run'] = len(downloaded) - summary['reused']
     summary['problems'] = problems + not_attempted
     summary['source_usage'] = count_sources(all_metadata)
 
@@ -1207,9 +1399,9 @@ def run_collection(args, exiter: GracefulExiter, storage_root: Path,
             print_colored(f"  ... and {len(failed_packages) - 10} more, see the run report", Colors.FAIL)
 
         if not exiter.is_shutdown_requested():
-            print_info("To retry failed packages, run:")
+            print_info("To retry failed packages, run the same command again:")
             print_colored(
-                f"  {sys.argv[0]} {args.directory} --output {storage_root} --resume",
+                f"  {sys.argv[0]} {args.directory} --output {storage_root}",
                 Colors.CYAN,
             )
 
@@ -1226,12 +1418,14 @@ def run_collection(args, exiter: GracefulExiter, storage_root: Path,
     if exiter.is_shutdown_requested():
         print_warning("Download interrupted by user, rerun with --resume to continue")
 
-    print_info(f"Archives and reports are stored in: {run_dir}")
+    print_info(f"Run reports are stored in: {run_dir}")
+    print_info(f"Archives are stored in the shared cache: {cache.root}")
     print_info("Offline installation of the collected set:")
     print_colored(
-        f"  python -m pip install --no-index --find-links {run_dir} -r {run_dir / ALL_REQUIREMENTS_NAME}",
+        f"  python -m pip install --no-index --find-links {cache.root} -r {run_dir / ALL_REQUIREMENTS_NAME}",
         Colors.GREEN,
     )
+    print_info("Use --refresh to ignore cached archives and download them again")
 
 
 def main():
@@ -1282,7 +1476,8 @@ def main():
         'unique_packages': 0,
         'variants': 0,
         'tasks': 0,
-        'skipped': 0,
+        'reused': 0,
+        'downloaded_this_run': 0,
         'downloaded': [],
         'problems': [],
         'interrupted': False,
