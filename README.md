@@ -63,11 +63,11 @@ The script is executed directly; installation into an environment is not require
 ## Usage
 
 ```bash
-# Default index and built-in fallback mirrors
+# Index from pip config or PIP_INDEX_URL, then pypi.org and the built-in mirrors
 python app.py /path/to/your/projects
 
-# Explicit output directory
-python app.py /path/to/your/projects --output ~/my_pip_backup
+# Custom storage root
+python app.py /path/to/your/projects --output ~/my_pip_storage
 
 # Explicit thread count
 python app.py /path/to/your/projects --workers 16
@@ -90,11 +90,12 @@ python app.py /path/to/your/projects --resume
 
 Download sources are tried in a fixed order until one of them succeeds:
 
-1. `--find-links DIR` when given: local directory searched with `--no-index`, no network access
-2. The primary index: `--index-url URL` when given, otherwise `https://pypi.org/simple/`
-3. The built-in mirror list when `--index-url` is not given and `--no-fallback` is not set:
+1. `--find-links DIR` when given, repeatable: local directory searched with `--no-index`, no network access
+2. The index configured in pip when `--index-url` is not given: `PIP_INDEX_URL` or the `index-url` value from `pip config`
+3. The primary index: `--index-url URL` when given, otherwise `https://pypi.org/simple/`
+4. The built-in mirror list when `--index-url` is not given and `--no-fallback` is not set:
    `https://pypi.python.org/simple/`, `https://mirrors.aliyun.com/pypi/simple/`, `https://pypi.tuna.tsinghua.edu.cn/simple/`
-4. `--mirror URL` entries, in the order given, repeatable
+5. `--mirror URL` entries, in the order given, repeatable
 
 `--offline` reduces the chain to the single `--find-links` source. Any other combination is rejected.
 
@@ -105,55 +106,66 @@ Rules:
 - `--no-fallback` removes the built-in mirror list while keeping the primary index and any explicit sources.
 - `--offline` disables every index source and requires `--find-links`.
 - All sources implement one contract, `IndexAdapter.fetch(request) -> AdapterResult`. `PipIndexAdapter` resolves through a package index, `PipFindLinksAdapter` resolves through a local directory; the chain treats them interchangeably.
-- Each package attempt is recorded per source in the package report and in the global report.
+- Each package attempt is recorded per source in the package report and in the global report; `report.txt` summarises successful downloads per source.
+- The source that succeeded last is moved to the front of the chain for the remaining packages, so a slow or dead index is not retried for every package.
+- pip runs with `--timeout 15 --retries 1` and `--disable-pip-version-check` per attempt; the chain provides the retry across sources.
 
 ### Output Structure
 
+The storage root is `~/smart-pip-collector` unless `--output` is given. Every run writes its own directory inside `packages/`, named `<date>_<time>_<label>`, where the label is the name of the scanned directory. Archives, reports and the log of a run stay together, so several different source trees can be collected into the same storage root without mixing their results.
+
 ```
-~/pip_packages/
-├── requests/
-│   └── 2.28.1/
-│       ├── requests-2.28.1-py3-none-any.whl
-│       └── .download_report.json
-├── django/
-│   └── 4.2.1/
-│       ├── Django-4.2.1-py3-none-any.whl
-│       └── .download_report.json
-├── six/
-│   └── six-1.17.0-py2.py3-none-any.whl
-├── all_requirements.txt
-└── runs/
-    └── 2026-03-08_14-22-01/
-        ├── run.log
-        ├── report.txt
-        ├── downloaded.txt
-        ├── problems.txt
-        └── global_download_report.json
+~/smart-pip-collector/
+└── packages/
+    ├── 2026-03-08_14-22-01_repositories/
+    │   ├── run.log
+    │   ├── report.txt
+    │   ├── downloaded.txt
+    │   ├── problems.txt
+    │   ├── all_requirements.txt
+    │   ├── global_download_report.json
+    │   ├── requests/
+    │   │   └── 2.28.1/
+    │   │       ├── requests-2.28.1-py3-none-any.whl
+    │   │       └── .download_report.json
+    │   ├── django/
+    │   │   └── 4.2.1/
+    │   │       ├── Django-4.2.1-py3-none-any.whl
+    │   │       └── .download_report.json
+    │   └── six/
+    │       └── six-1.17.0-py2.py3-none-any.whl
+    └── 2026-03-08_16-05-44_services/
+        └── ...
 ```
 
 - Pinned versions go to `package/version/`; requirements without a version constraint go to `package/`.
 - A failed attempt leaves `.error_report.json` next to the archives it managed to fetch.
-- `all_requirements.txt` in the output root is rewritten on every run and contains the merged dependency set with the projects that require each entry.
-- `runs/` contains one directory per run, named `YYYY-MM-DD_HH-MM-SS` (a numeric suffix is appended on collision). The directory is created before scanning starts, so an aborted or failed run still leaves a log and a report with everything processed up to that point.
+- A numeric suffix is appended to the run directory name on collision.
+- The run directory is created before scanning starts, so an aborted or failed run still leaves a log and a report with everything processed up to that point.
+- `--resume` treats every run directory under `packages/` as the resume base: a package that already has a successful `.download_report.json` there is skipped, everything else is downloaded again into the new run directory.
+- Each run is self-contained, so installing from an older run requires pointing pip at that run directory, or at several of them with repeated `--find-links`.
 
 ### Run Artifacts
 
-Every run writes its own directory under `runs/`:
+Every run directory holds its own artifacts:
 
-| File                          | Content                                                                                                                                                                       |
-|-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `run.log`                     | Full console output of the run with ANSI color codes stripped, including warnings, per-package results and the final report                                                   |
-| `report.txt`                  | Run metadata, the ordered list of download sources, then `DOWNLOADED WITHOUT ERRORS` and `PROBLEMS` sections                                                                  |
-| `downloaded.txt`              | Only the successful set: one requirement per line with extras preserved, deduplicated across projects; includes packages downloaded by earlier runs and skipped by `--resume` |
-| `problems.txt`                | Failed, rate limited, cancelled and not attempted packages with the summarized error of the last attempted source                                                             |
-| `global_download_report.json` | Machine-readable report: counters, sources, per-package metadata with every source attempt                                                                                    |
+| File | Content |
+|------|---------|
+| `run.log` | Full console output of the run with ANSI color codes stripped, including warnings, per-package results and the final report |
+| `report.txt` | Run metadata (storage root, run directory, label, search directory, sources, per-source counts), then `DOWNLOADED WITHOUT ERRORS` and `PROBLEMS` sections |
+| `downloaded.txt` | Only the successful set: one requirement per line with extras preserved, deduplicated across projects; includes packages downloaded by earlier runs and skipped by `--resume` |
+| `problems.txt` | Failed, rate limited, cancelled and not attempted packages with the summarized error of the last attempted source |
+| `all_requirements.txt` | Merged dependency set of the scanned tree with the projects that require each entry |
+| `global_download_report.json` | Machine-readable report: counters, sources, per-package metadata with every source attempt |
 
 `report.txt` layout:
 
 ```
 Smart Pip Collector run report
 ============================================================
-Run directory: /home/user/pip_packages/runs/2026-03-08_14-22-01
+Storage root: /home/user/smart-pip-collector
+Run directory: /home/user/smart-pip-collector/packages/2026-03-08_14-22-01_repositories
+Run label: repositories
 Started: 2026-03-08T14:22:01
 Finished: 2026-03-08T14:26:37
 Elapsed time: 00:04:36
@@ -167,8 +179,12 @@ Downloaded in this run: 88
 Interrupted by user: no
 
 Download sources:
-  1. pypi.org (https://pypi.org/simple/)
-  2. mirrors.aliyun.com (https://mirrors.aliyun.com/pypi/simple/)
+  1. pip-config:mirror.local (https://mirror.local/simple/)
+  2. pypi.org (https://pypi.org/simple/)
+
+Successful downloads per source:
+  mirror.local: 86
+  pypi.org: 2
 
 DOWNLOADED WITHOUT ERRORS (88)
 ------------------------------------------------------------
@@ -211,12 +227,12 @@ Per-package report (`.download_report.json` inside `package/version/`):
 }
 ```
 
-Global report (`runs/<timestamp>/global_download_report.json`):
+Global report (`global_download_report.json` in the run directory):
 
 ```json
 {
   "timestamp": "2026-03-08T14:26:37",
-  "run_directory": "/home/user/pip_packages/runs/2026-03-08_14-22-01",
+  "run_directory": "/home/user/smart-pip-collector/packages/2026-03-08_14-22-01_repositories",
   "sources": ["pypi.org (https://pypi.org/simple/)"],
   "total_packages": 91,
   "successful": 88,
@@ -230,22 +246,23 @@ Global report (`runs/<timestamp>/global_download_report.json`):
 ### Offline Installation
 
 ```bash
-python -m pip install --no-index --find-links ~/pip_packages -r ~/pip_packages/all_requirements.txt
+python -m pip install --no-index --find-links ~/smart-pip-collector/packages/2026-03-08_14-22-01_repositories \
+    -r ~/smart-pip-collector/packages/2026-03-08_14-22-01_repositories/all_requirements.txt
 ```
 
-Entries without a version constraint resolve to the newest archive present in the output directory.
+Several runs can be supplied at once with repeated `--find-links`. Entries without a version constraint resolve to the newest archive present in the given directories.
 
 ### Parameters
 
 | Parameter | Short | Default | Description |
 |-----------|-------|---------|-------------|
 | `directory` | | required | Directory searched recursively for `requirements.txt` |
-| `--output` | `-o` | `~/pip_packages` | Output directory for archives and run artifacts |
+| `--output` | `-o` | `~/smart-pip-collector` | Storage root; runs are created under `<root>/packages/` |
 | `--workers` | `-w` | CPU count x2 | Number of download threads |
 | `--resume` | `-r` | off | Skip packages already downloaded successfully, retry the rest |
 | `--index-url` | `-i` | `https://pypi.org/simple/` | Primary index; when set explicitly, the built-in mirror list is disabled |
 | `--mirror` | `-m` | none | Additional index tried after the primary one, repeatable |
-| `--find-links` | `-f` | none | Local directory with archives, tried before any index |
+| `--find-links` | `-f` | none | Local directory with archives, tried before any index, repeatable |
 | `--no-fallback` | | off | Disable the built-in mirror list |
 | `--offline` | | off | Use only `--find-links`, no index sources |
 | `--timeout` | | `300` | Per-package download timeout in seconds |
