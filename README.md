@@ -140,13 +140,13 @@ Rules:
 
 Every run writes its own directory under `runs/`:
 
-| File | Content |
-|------|---------|
-| `run.log` | Full console output of the run with ANSI color codes stripped, including warnings, per-package results and the final report |
-| `report.txt` | Run metadata, the ordered list of download sources, then `DOWNLOADED WITHOUT ERRORS` and `PROBLEMS` sections |
-| `downloaded.txt` | Only the successful set: one requirement per line with extras preserved, deduplicated across projects; includes packages downloaded by earlier runs and skipped by `--resume` |
-| `problems.txt` | Failed, rate limited, cancelled and not attempted packages with the summarized error of the last attempted source |
-| `global_download_report.json` | Machine-readable report: counters, sources, per-package metadata with every source attempt |
+| File                          | Content                                                                                                                                                                       |
+|-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `run.log`                     | Full console output of the run with ANSI color codes stripped, including warnings, per-package results and the final report                                                   |
+| `report.txt`                  | Run metadata, the ordered list of download sources, then `DOWNLOADED WITHOUT ERRORS` and `PROBLEMS` sections                                                                  |
+| `downloaded.txt`              | Only the successful set: one requirement per line with extras preserved, deduplicated across projects; includes packages downloaded by earlier runs and skipped by `--resume` |
+| `problems.txt`                | Failed, rate limited, cancelled and not attempted packages with the summarized error of the last attempted source                                                             |
+| `global_download_report.json` | Machine-readable report: counters, sources, per-package metadata with every source attempt                                                                                    |
 
 `report.txt` layout:
 
