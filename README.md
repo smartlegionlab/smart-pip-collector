@@ -122,6 +122,7 @@ The storage root is `~/smart-pip-collector` unless `--output` is given. It holds
 │   ├── requests-2.28.1-py3-none-any.whl
 │   ├── Django-4.2.1-py3-none-any.whl
 │   └── six-1.17.0-py2.py3-none-any.whl
+├── history.jsonl
 └── runs/
     ├── 2026-03-08_14-22-01_repositories/
     │   ├── run.log
@@ -138,6 +139,7 @@ The storage root is `~/smart-pip-collector` unless `--output` is given. It holds
 - The cache is shared: a second run of the same tree, or a run of another tree that needs the same package, reuses the archive.
 - `runs/<date>_<time>_<label>/` holds the reports and the log of one run; the label is the name of the scanned directory, so runs of different source trees stay distinguishable. A numeric suffix is appended on collision.
 - The run directory is created before scanning starts, so an aborted or failed run still leaves a log and a report with everything processed up to that point.
+- `history.jsonl` in the storage root gets one JSON line per run: timestamps, label, search directory, run directory, counters, resolved unpinned versions and the interruption flag. It is append-only and never rewritten.
 
 ### Run Artifacts
 
@@ -148,8 +150,8 @@ Every run directory holds its own artifacts:
 | `run.log` | Full console output of the run with ANSI color codes stripped, including warnings, per-package results and the final report |
 | `report.txt` | Run metadata (storage root, run directory, label, search directory, sources, per-source counts), then `DOWNLOADED WITHOUT ERRORS` and `PROBLEMS` sections |
 | `downloaded.txt` | Only the successful set: one requirement per line with extras preserved, deduplicated across projects; includes packages taken from the cache |
+| `all_requirements.txt` | Merged set with resolved versions, pin notes and the projects that require each entry |
 | `problems.txt` | Failed, rate limited, cancelled and not attempted packages with the summarized error of the last attempted source |
-| `all_requirements.txt` | Merged dependency set of the scanned tree with the projects that require each entry |
 | `global_download_report.json` | Machine-readable report: counters, sources, per-package metadata with the cache flag and every source attempt |
 
 `report.txt` layout:
@@ -158,7 +160,7 @@ Every run directory holds its own artifacts:
 Smart Pip Collector run report
 ============================================================
 Storage root: /home/user/smart-pip-collector
-Run directory: /home/user/smart-pip-collector/packages/2026-03-08_14-22-01_repositories
+Run directory: /home/user/smart-pip-collector/runs/2026-03-08_14-22-01_repositories
 Run label: repositories
 Started: 2026-03-08T14:22:01
 Finished: 2026-03-08T14:26:37
@@ -236,17 +238,42 @@ Each entry in `packages` carries `package`, `version`, `success`, `cached`, `sou
 
 ### Archive Cache
 
-Before a package is downloaded, the cache is asked for an archive of that package and version (any version when the requirement is unpinned). A cached archive is accepted when:
+The cache is the single place where archives live. Before a package is downloaded, the cache is asked for an archive of that package and version (any version when the requirement is unpinned). A cached archive is accepted when:
 
-- the file exists and its size matches the cache index
+- the file exists and its size matches `cache_index.json`
 - the archive structure is readable: zip for wheels, tar for sdists
-- the sha256 matches the cache index when a hash is recorded
+- the sha256 matches `cache_index.json` when a hash is recorded
 
 A file that fails any check is deleted, removed from the index and downloaded again. `--no-verify` keeps only the size and structure checks, which is faster on large caches. `--refresh` bypasses the cache entirely.
 
 Downloads go into a staging directory inside the cache and are moved into place only after pip reports success, so an incomplete or failed download never poisons the cache and parallel threads never touch each other's files.
 
-The cache is not garbage collected: archives accumulate until the directory is removed manually. Unpinned requirements resolve to whatever archive is already cached; use `--refresh` to pull the current release.
+### Cache Maintenance
+
+The cache has no automatic eviction: deleting a working archive silently would cost a network round trip that may not be available later. Growth is controlled explicitly.
+
+```bash
+# Validate every archive, drop damaged files and stale index entries, print totals
+python app.py --verify-cache
+
+# Same checks without hashing, only sizes and archive structure
+python app.py --verify-cache --no-verify
+```
+
+`--verify-cache` runs on its own: the directory argument is not required, nothing is scanned or downloaded and no run directory is created. Every ordinary run prints cache content (archive count, package count, size) before downloading.
+
+Removing archives that are no longer needed is left to the operator: the cache is a plain directory, and entries keep their distribution and version in the file name.
+
+### Unpinned Requirements
+
+A requirement without a version constraint cannot be resolved without asking an index, and asking an index defeats offline use. The rule is therefore:
+
+- if the cache holds any version of that package, the newest cached version is used and reported as the resolved version
+- if the cache holds nothing, the archive is downloaded once and the version reported by the index is recorded
+- `all_requirements.txt` always records the resolved version, so the artifact of a run is reproducible even when the source requirement was unpinned
+- `--refresh` fetches the current release of an unpinned requirement and adds it to the cache next to the previous versions
+
+The run report lists every unpinned requirement and the version it resolved to.
 
 ### Offline Installation
 
@@ -265,6 +292,7 @@ The `--find-links` path is the shared cache and does not change between runs. En
 | `--output` | `-o` | `~/smart-pip-collector` | Storage root; runs are created under `<root>/packages/` |
 | `--workers` | `-w` | CPU count x2 | Number of download threads |
 | `--refresh` | | off | Ignore the cache and download every package again |
+| `--verify-cache` | | off | Validate the cache, drop damaged archives and stale index entries, then exit |
 | `--no-verify` | | off | Validate cached archives by size and structure only, skip sha256 |
 | `--resume` | `-r` | off | Deprecated no-op, cached archives are reused automatically |
 | `--index-url` | `-i` | pip config, then `https://pypi.org/simple/` | Primary index; when set explicitly, pip config and the built-in mirror list are ignored |
@@ -292,8 +320,8 @@ The `--find-links` path is the shared cache and does not change between runs. En
 - Environment markers are not evaluated; a package guarded by a platform-specific marker is downloaded for the current platform regardless of the marker
 - An index that responds with errors other than network failures is not disabled; every package pays the retry cost against it
 - Concurrent runs share one cache without locking; two runs that need the same missing package may download it twice, the staging move keeps one consistent copy
-- The cache has no eviction policy and grows until removed manually
-- An unpinned requirement is satisfied by any cached version of the package, so a newer release is only fetched with `--refresh`
+- The cache is not pruned automatically; use `--verify-cache` to drop damaged archives and remove obsolete ones by hand
+- An unpinned requirement is satisfied by the newest cached version, so a newer release is only fetched with `--refresh`
 - PyPI rate limiting is possible with a large number of requests; retry the same command later, cached packages are skipped
 
 ---
