@@ -35,7 +35,8 @@ GLOBAL_REPORT_NAME = "global_download_report.json"
 ALL_REQUIREMENTS_NAME = "all_requirements.txt"
 SUCCESS_REPORT_NAME = ".download_report.json"
 FAILURE_REPORT_NAME = ".error_report.json"
-RUNS_DIR_NAME = "runs"
+STORAGE_DIR_NAME = "smart-pip-collector"
+PACKAGES_DIR_NAME = "packages"
 RUN_LOG_NAME = "run.log"
 RUN_REPORT_NAME = "report.txt"
 RUN_DOWNLOADED_NAME = "downloaded.txt"
@@ -217,15 +218,21 @@ class RunLogger:
         return False
 
 
-def create_run_dir(target_base: Path) -> Path:
-    runs_root = target_base / RUNS_DIR_NAME
-    runs_root.mkdir(parents=True, exist_ok=True)
+def run_label_for(directory: str) -> str:
+    name = Path(directory).expanduser().absolute().name or 'root'
+    label = re.sub(r'[^A-Za-z0-9._-]+', '_', name).strip('._-')
+    return label or 'root'
 
-    base_name = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
-    candidate = runs_root / base_name
+
+def create_run_dir(storage_root: Path, label: str) -> Path:
+    packages_root = storage_root / PACKAGES_DIR_NAME
+    packages_root.mkdir(parents=True, exist_ok=True)
+
+    base_name = f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_{label}"
+    candidate = packages_root / base_name
     suffix = 1
     while candidate.exists():
-        candidate = runs_root / f"{base_name}_{suffix}"
+        candidate = packages_root / f"{base_name}_{suffix}"
         suffix += 1
     candidate.mkdir(parents=True, exist_ok=False)
     return candidate
@@ -258,6 +265,16 @@ def summarize_metadata(all_metadata: Sequence[Dict]) -> Tuple[List[Tuple[str, st
     return downloaded, problems
 
 
+def count_sources(all_metadata: Sequence[Dict]) -> Dict[str, int]:
+    usage: Dict[str, int] = {}
+    for metadata in all_metadata:
+        source = metadata.get('source')
+        if not source or not metadata.get('success'):
+            continue
+        usage[str(source)] = usage.get(str(source), 0) + 1
+    return dict(sorted(usage.items(), key=lambda item: (-item[1], item[0])))
+
+
 def write_lines(path: Path, lines: Sequence[str]) -> None:
     try:
         with open(path, 'w', encoding='utf-8') as handle:
@@ -288,7 +305,9 @@ def write_run_artifacts(run_dir: Path, summary: Dict) -> None:
     report_lines = [
         'Smart Pip Collector run report',
         '=' * 60,
+        f"Storage root: {summary.get('storage_root', '')}",
         f"Run directory: {run_dir}",
+        f"Run label: {summary.get('run_label', '')}",
         f"Started: {summary.get('started', '')}",
         f"Finished: {summary.get('finished', '')}",
         f"Elapsed time: {summary.get('elapsed', '')}",
@@ -305,6 +324,13 @@ def write_run_artifacts(run_dir: Path, summary: Dict) -> None:
     ]
     for position, description in enumerate(summary.get('sources', []), 1):
         report_lines.append(f"  {position}. {description}")
+
+    usage = summary.get('source_usage') or {}
+    if usage:
+        report_lines.append('')
+        report_lines.append('Successful downloads per source:')
+        for name, count in usage.items():
+            report_lines.append(f"  {name}: {count}")
 
     report_lines.append('')
     report_lines.append(f'DOWNLOADED WITHOUT ERRORS ({len(downloaded_lines)})')
@@ -601,13 +627,16 @@ def adapter_name_for(url: str) -> str:
 def build_chain(args) -> AdapterChain:
     adapters: List[IndexAdapter] = []
 
-    if args.find_links:
-        local_dir = Path(args.find_links).expanduser().absolute()
-        adapters.append(PipFindLinksAdapter('find-links', str(local_dir)))
+    for raw_path in args.find_links or []:
+        local_dir = Path(raw_path).expanduser().absolute()
+        adapters.append(PipFindLinksAdapter(f'find-links:{local_dir.name}', str(local_dir)))
 
     if args.offline:
         if not adapters:
             print_error("Offline mode requires --find-links DIR")
+            sys.exit(1)
+        if args.index_url or args.mirror:
+            print_error("Offline mode rejects --index-url and --mirror")
             sys.exit(1)
     elif args.index_url:
         url = normalize_index_url(args.index_url)
@@ -959,9 +988,15 @@ def download_all_packages(tasks: Sequence[Tuple[Dependency, str]], target_dir: P
     return failed_packages, rate_limited_packages, cancelled_packages, all_metadata, not_attempted
 
 
-def completed_versions(target_dir: Path) -> Set[Tuple[str, str]]:
+def completed_versions(storage_root: Path) -> Set[Tuple[str, str]]:
     completed: Set[Tuple[str, str]] = set()
-    for report_path in target_dir.rglob(SUCCESS_REPORT_NAME):
+
+    packages_root = storage_root / PACKAGES_DIR_NAME
+    search_root = packages_root if packages_root.is_dir() else storage_root
+    if not search_root.is_dir():
+        return completed
+
+    for report_path in search_root.rglob(SUCCESS_REPORT_NAME):
         try:
             with open(report_path, 'r') as handle:
                 data = json.load(handle)
@@ -976,9 +1011,9 @@ def completed_versions(target_dir: Path) -> Set[Tuple[str, str]]:
     return completed
 
 
-def build_tasks(dependencies: Dict[str, Dependency], target_dir: Path,
+def build_tasks(dependencies: Dict[str, Dependency], storage_root: Path,
                 resume: bool) -> Tuple[List[Tuple[Dependency, str]], List[Tuple[str, str, Tuple[str, ...]]]]:
-    completed = completed_versions(target_dir) if resume else set()
+    completed = completed_versions(storage_root) if resume else set()
     tasks: List[Tuple[Dependency, str]] = []
     skipped: List[Tuple[str, str, Tuple[str, ...]]] = []
 
@@ -1019,12 +1054,12 @@ def build_parser() -> argparse.ArgumentParser:
         description='Collect dependencies from requirements.txt files and download their archives.',
     )
     parser.add_argument('directory', help='directory to search for requirements.txt')
-    parser.add_argument('--output', '-o', help='directory for downloaded archives (default ~/pip_packages)')
+    parser.add_argument('--output', '-o', help=f'storage root (default ~/{STORAGE_DIR_NAME})')
     parser.add_argument('--workers', '-w', type=int, help='number of download threads (default CPU x2)')
     parser.add_argument('--resume', '-r', action='store_true', help='skip packages already downloaded successfully')
     parser.add_argument('--index-url', '-i', help=f'primary package index; when set, no fallback sources are used (default {DEFAULT_INDEX_URL})')
     parser.add_argument('--mirror', '-m', action='append', help='additional index URL tried after the primary one, repeatable')
-    parser.add_argument('--find-links', '-f', help='local directory with wheel files, tried first')
+    parser.add_argument('--find-links', '-f', action='append', help='local directory with wheel files, tried first, repeatable')
     parser.add_argument('--no-fallback', action='store_true', help='disable the built-in mirror list')
     parser.add_argument('--offline', action='store_true', help='use only --find-links, no network sources')
     parser.add_argument('--timeout', type=int, default=DOWNLOAD_TIMEOUT, help=f'per package download timeout in seconds (default {DOWNLOAD_TIMEOUT})')
@@ -1032,7 +1067,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_collection(args, exiter: GracefulExiter, target_base: Path,
+def run_collection(args, exiter: GracefulExiter, storage_root: Path,
                    run_dir: Path, summary: Dict, start_time: float) -> None:
     requirements_files = find_requirements_files(args.directory)
     if not requirements_files:
@@ -1066,13 +1101,13 @@ def run_collection(args, exiter: GracefulExiter, target_base: Path,
 
     max_workers = args.workers if args.workers else get_optimal_workers()
 
-    tasks, skipped = build_tasks(dependencies, target_base, args.resume)
+    tasks, skipped = build_tasks(dependencies, storage_root, args.resume)
     summary['tasks'] = len(tasks)
     summary['skipped'] = len(skipped)
     if skipped:
         print_info(f"Resume mode: {len(skipped)} packages already downloaded, skipped")
 
-    write_all_requirements(target_base, dependencies)
+    write_all_requirements(run_dir, dependencies)
 
     if not tasks:
         print_success("Nothing to download")
@@ -1081,13 +1116,14 @@ def run_collection(args, exiter: GracefulExiter, target_base: Path,
 
     (failed_packages, rate_limited_packages, cancelled_packages,
      all_metadata, not_attempted) = download_all_packages(
-        tasks, target_base, max_workers, exiter, chain, args.timeout, run_dir,
+        tasks, run_dir, max_workers, exiter, chain, args.timeout, run_dir,
     )
 
     downloaded, problems = summarize_metadata(all_metadata)
     summary['downloaded'] = list(skipped) + downloaded
     summary['downloaded_this_run'] = len(downloaded)
     summary['problems'] = problems + not_attempted
+    summary['source_usage'] = count_sources(all_metadata)
 
     elapsed_time = time.time() - start_time
 
@@ -1129,7 +1165,7 @@ def run_collection(args, exiter: GracefulExiter, target_base: Path,
         if not exiter.is_shutdown_requested():
             print_info("To retry failed packages, run:")
             print_colored(
-                f"  {sys.argv[0]} {args.directory} --output {target_base} --resume",
+                f"  {sys.argv[0]} {args.directory} --output {storage_root} --resume",
                 Colors.CYAN,
             )
 
@@ -1146,10 +1182,10 @@ def run_collection(args, exiter: GracefulExiter, target_base: Path,
     if exiter.is_shutdown_requested():
         print_warning("Download interrupted by user, rerun with --resume to continue")
 
-    print_info(f"Archives are stored in: {target_base}")
+    print_info(f"Archives and reports are stored in: {run_dir}")
     print_info("Offline installation of the collected set:")
     print_colored(
-        f"  python -m pip install --no-index --find-links {target_base} -r {target_base / ALL_REQUIREMENTS_NAME}",
+        f"  python -m pip install --no-index --find-links {run_dir} -r {run_dir / ALL_REQUIREMENTS_NAME}",
         Colors.GREEN,
     )
 
@@ -1177,21 +1213,24 @@ def main():
     print_info(f"Version: {__version__}")
     print_info(f"Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
-    target_base = Path(args.output).expanduser().absolute() if args.output else Path.home() / 'pip_packages'
-    print_info(f"Target directory: {target_base}")
+    storage_root = Path(args.output).expanduser().absolute() if args.output else Path.home() / STORAGE_DIR_NAME
+    run_label = run_label_for(args.directory)
+    print_info(f"Storage root: {storage_root}")
 
     try:
-        target_base.mkdir(parents=True, exist_ok=True)
-        run_dir = create_run_dir(target_base)
+        storage_root.mkdir(parents=True, exist_ok=True)
+        run_dir = create_run_dir(storage_root, run_label)
     except OSError as exc:
-        print_error(f"Failed to create directory {target_base}: {exc}")
+        print_error(f"Failed to create directory {storage_root}: {exc}")
         sys.exit(1)
 
     logger = RunLogger(run_dir / RUN_LOG_NAME)
     logger.attach()
 
     summary: Dict = {
+        'storage_root': str(storage_root),
         'run_directory': str(run_dir),
+        'run_label': run_label,
         'started': datetime.now().isoformat(timespec='seconds'),
         'search_directory': str(Path(args.directory).expanduser().absolute()),
         'sources': [],
@@ -1207,7 +1246,7 @@ def main():
 
     try:
         print_info(f"Run directory: {run_dir}")
-        run_collection(args, exiter, target_base, run_dir, summary, start_time)
+        run_collection(args, exiter, storage_root, run_dir, summary, start_time)
     finally:
         summary['finished'] = datetime.now().isoformat(timespec='seconds')
         summary['elapsed'] = format_duration(time.time() - start_time)
