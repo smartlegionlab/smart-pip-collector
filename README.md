@@ -43,7 +43,8 @@ Use of this software is governed by the terms in [DISCLAIMER.md](https://github.
 - **Concurrency** - thread pool sized from the CPU count, or set explicitly
 - **Graceful shutdown** - the first Ctrl+C or SIGTERM cancels pending tasks and terminates running pip processes, the second forces exit
 - **Resume mode** - `--resume` skips packages already downloaded successfully and retries the rest
-- **Per-run artifacts** - every run creates a dated directory with a console log, a plain list of packages downloaded without errors, and a list of problems
+- **pip configuration respected** - without `--index-url` the index from `PIP_INDEX_URL` or `pip config` is used before the built-in defaults
+- **Per-run artifacts** - every run creates `packages/<date>_<time>_<label>/` with the archives, a console log, a plain list of packages downloaded without errors and a list of problems
 
 ## Requirements
 
@@ -239,9 +240,12 @@ Global report (`global_download_report.json` in the run directory):
   "failed": 3,
   "rate_limited": 0,
   "cancelled": 0,
+  "not_attempted": 0,
   "packages": []
 }
 ```
+
+A failed attempt writes `.error_report.json` with `status: failed`, the summarized `error`, the `rate_limited` flag and every source attempt.
 
 ### Offline Installation
 
@@ -259,8 +263,8 @@ Several runs can be supplied at once with repeated `--find-links`. Entries witho
 | `directory` | | required | Directory searched recursively for `requirements.txt` |
 | `--output` | `-o` | `~/smart-pip-collector` | Storage root; runs are created under `<root>/packages/` |
 | `--workers` | `-w` | CPU count x2 | Number of download threads |
-| `--resume` | `-r` | off | Skip packages already downloaded successfully, retry the rest |
-| `--index-url` | `-i` | `https://pypi.org/simple/` | Primary index; when set explicitly, the built-in mirror list is disabled |
+| `--resume` | `-r` | off | Skip packages already downloaded successfully in any previous run, retry the rest |
+| `--index-url` | `-i` | pip config, then `https://pypi.org/simple/` | Primary index; when set explicitly, pip config and the built-in mirror list are ignored |
 | `--mirror` | `-m` | none | Additional index tried after the primary one, repeatable |
 | `--find-links` | `-f` | none | Local directory with archives, tried before any index, repeatable |
 | `--no-fallback` | | off | Disable the built-in mirror list |
@@ -284,7 +288,8 @@ Several runs can be supplied at once with repeated `--find-links`. Entries witho
 - VCS links and direct URL requirements are not collected
 - Environment markers are not evaluated; a package guarded by a platform-specific marker is downloaded for the current platform regardless of the marker
 - An index that responds with errors other than network failures is not disabled; every package pays the retry cost against it
-- Concurrent runs writing into the same output directory are not coordinated; resume state is derived from per-package reports on disk
+- Concurrent runs sharing one storage root are not coordinated; resume state is derived from per-package reports on disk
+- A run directory keeps its own archives, so packages downloaded by an earlier run are not linked into later runs; pass several `--find-links` directories to install from more than one run
 - PyPI rate limiting is possible with a large number of requests; retry later with `--resume`
 
 ---
