@@ -42,7 +42,7 @@ Use of this software is governed by the terms in [DISCLAIMER.md](https://github.
 - **Project tracking** - every package records the projects that require it
 - **Concurrency** - thread pool sized from the CPU count, or set explicitly
 - **Graceful shutdown** - the first Ctrl+C or SIGTERM cancels pending tasks and terminates running pip processes, the second forces exit
-- **Resume mode** - `--resume` skips packages already downloaded successfully and retries the rest
+- **Resume mode** 
 - **pip configuration respected** - without `--index-url` the index from `PIP_INDEX_URL` or `pip config` is used before the built-in defaults
 - **Per-run artifacts** - every run creates `packages/<date>_<time>_<label>/` with the archives, a console log, a plain list of packages downloaded without errors and a list of problems
 
@@ -83,8 +83,8 @@ python app.py /srv/projects --mirror https://pypi.tuna.tsinghua.edu.cn/simple/
 # Fully offline: only the local wheel directory, no network sources
 python app.py /srv/projects --find-links /srv/wheelhouse --offline
 
-# Continue an interrupted or partially failed run
-python app.py /path/to/your/projects --resume
+# Ignore the cache and download everything again
+python app.py /path/to/your/projects --refresh
 ```
 
 ### Download Sources
@@ -113,38 +113,31 @@ Rules:
 
 ### Output Structure
 
-The storage root is `~/smart-pip-collector` unless `--output` is given. Every run writes its own directory inside `packages/`, named `<date>_<time>_<label>`, where the label is the name of the scanned directory. Archives, reports and the log of a run stay together, so several different source trees can be collected into the same storage root without mixing their results.
+The storage root is `~/smart-pip-collector` unless `--output` is given. It holds one archive cache shared by all runs and a separate directory per run.
 
 ```
 ~/smart-pip-collector/
-└── packages/
+├── packages/
+│   ├── cache_index.json
+│   ├── requests-2.28.1-py3-none-any.whl
+│   ├── Django-4.2.1-py3-none-any.whl
+│   └── six-1.17.0-py2.py3-none-any.whl
+└── runs/
     ├── 2026-03-08_14-22-01_repositories/
     │   ├── run.log
     │   ├── report.txt
     │   ├── downloaded.txt
     │   ├── problems.txt
     │   ├── all_requirements.txt
-    │   ├── global_download_report.json
-    │   ├── requests/
-    │   │   └── 2.28.1/
-    │   │       ├── requests-2.28.1-py3-none-any.whl
-    │   │       └── .download_report.json
-    │   ├── django/
-    │   │   └── 4.2.1/
-    │   │       ├── Django-4.2.1-py3-none-any.whl
-    │   │       └── .download_report.json
-    │   └── six/
-    │       └── six-1.17.0-py2.py3-none-any.whl
+    │   └── global_download_report.json
     └── 2026-03-08_16-05-44_services/
         └── ...
 ```
 
-- Pinned versions go to `package/version/`; requirements without a version constraint go to `package/`.
-- A failed attempt leaves `.error_report.json` next to the archives it managed to fetch.
-- A numeric suffix is appended to the run directory name on collision.
+- `packages/` is a flat directory: pip resolves archives from it with a single `--find-links`, and duplicate versions of the same package coexist because the file name is unique. Different versions of one package are never downloaded twice.
+- The cache is shared: a second run of the same tree, or a run of another tree that needs the same package, reuses the archive.
+- `runs/<date>_<time>_<label>/` holds the reports and the log of one run; the label is the name of the scanned directory, so runs of different source trees stay distinguishable. A numeric suffix is appended on collision.
 - The run directory is created before scanning starts, so an aborted or failed run still leaves a log and a report with everything processed up to that point.
-- `--resume` treats every run directory under `packages/` as the resume base: a package that already has a successful `.download_report.json` there is skipped, everything else is downloaded again into the new run directory.
-- Each run is self-contained, so installing from an older run requires pointing pip at that run directory, or at several of them with repeated `--find-links`.
 
 ### Run Artifacts
 
@@ -154,10 +147,10 @@ Every run directory holds its own artifacts:
 |------|---------|
 | `run.log` | Full console output of the run with ANSI color codes stripped, including warnings, per-package results and the final report |
 | `report.txt` | Run metadata (storage root, run directory, label, search directory, sources, per-source counts), then `DOWNLOADED WITHOUT ERRORS` and `PROBLEMS` sections |
-| `downloaded.txt` | Only the successful set: one requirement per line with extras preserved, deduplicated across projects; includes packages downloaded by earlier runs and skipped by `--resume` |
+| `downloaded.txt` | Only the successful set: one requirement per line with extras preserved, deduplicated across projects; includes packages taken from the cache |
 | `problems.txt` | Failed, rate limited, cancelled and not attempted packages with the summarized error of the last attempted source |
 | `all_requirements.txt` | Merged dependency set of the scanned tree with the projects that require each entry |
-| `global_download_report.json` | Machine-readable report: counters, sources, per-package metadata with every source attempt |
+| `global_download_report.json` | Machine-readable report: counters, sources, per-package metadata with the cache flag and every source attempt |
 
 `report.txt` layout:
 
@@ -175,8 +168,8 @@ requirements.txt files: 12
 Unique packages: 84
 Version variants: 91
 Download tasks: 91
-Already downloaded, skipped by resume: 0
-Downloaded in this run: 88
+Reused from cache: 74
+Downloaded in this run: 14
 Interrupted by user: no
 
 Download sources:
@@ -204,27 +197,21 @@ not attempted: numpy (1.26.4) - run stopped before the task was processed
 
 ### Report Formats
 
-Per-package report (`.download_report.json` inside `package/version/`):
+Cache index (`packages/cache_index.json`) records what the cache holds and what to validate against:
 
 ```json
 {
-  "package": "requests",
-  "version": "2.28.1",
-  "download_time": "2026-03-08T14:22:14",
-  "source": "pypi.org",
-  "source_location": "https://pypi.org/simple/",
-  "source_projects": ["project_a", "project_b"],
-  "status": "success",
-  "files": ["requests-2.28.1-py3-none-any.whl"],
-  "attempts": [
-    {
+  "version": 1,
+  "files": {
+    "requests-2.28.1-py3-none-any.whl": {
+      "package": "requests",
+      "version": "2.28.1",
+      "size": 62574,
+      "sha256": "942c5a758f98d790eaed1a29cb6eefc7ffb0d1cf364e0f5a0b2f6f8f3c0f2b8b",
       "source": "pypi.org",
-      "success": true,
-      "duration": 1.284,
-      "rate_limited": false,
-      "error": ""
+      "added": "2026-03-08T14:22:14"
     }
-  ]
+  }
 }
 ```
 
@@ -233,7 +220,7 @@ Global report (`global_download_report.json` in the run directory):
 ```json
 {
   "timestamp": "2026-03-08T14:26:37",
-  "run_directory": "/home/user/smart-pip-collector/packages/2026-03-08_14-22-01_repositories",
+  "run_directory": "/home/user/smart-pip-collector/runs/2026-03-08_14-22-01_repositories",
   "sources": ["pypi.org (https://pypi.org/simple/)"],
   "total_packages": 91,
   "successful": 88,
@@ -245,16 +232,30 @@ Global report (`global_download_report.json` in the run directory):
 }
 ```
 
-A failed attempt writes `.error_report.json` with `status: failed`, the summarized `error`, the `rate_limited` flag and every source attempt.
+Each entry in `packages` carries `package`, `version`, `success`, `cached`, `source`, `files`, `attempts` (one record per source with `duration`, `rate_limited` and the summarized `error`) and the error text for failed packages.
+
+### Archive Cache
+
+Before a package is downloaded, the cache is asked for an archive of that package and version (any version when the requirement is unpinned). A cached archive is accepted when:
+
+- the file exists and its size matches the cache index
+- the archive structure is readable: zip for wheels, tar for sdists
+- the sha256 matches the cache index when a hash is recorded
+
+A file that fails any check is deleted, removed from the index and downloaded again. `--no-verify` keeps only the size and structure checks, which is faster on large caches. `--refresh` bypasses the cache entirely.
+
+Downloads go into a staging directory inside the cache and are moved into place only after pip reports success, so an incomplete or failed download never poisons the cache and parallel threads never touch each other's files.
+
+The cache is not garbage collected: archives accumulate until the directory is removed manually. Unpinned requirements resolve to whatever archive is already cached; use `--refresh` to pull the current release.
 
 ### Offline Installation
 
 ```bash
-python -m pip install --no-index --find-links ~/smart-pip-collector/packages/2026-03-08_14-22-01_repositories \
-    -r ~/smart-pip-collector/packages/2026-03-08_14-22-01_repositories/all_requirements.txt
+python -m pip install --no-index --find-links ~/smart-pip-collector/packages \
+    -r ~/smart-pip-collector/runs/2026-03-08_14-22-01_repositories/all_requirements.txt
 ```
 
-Several runs can be supplied at once with repeated `--find-links`. Entries without a version constraint resolve to the newest archive present in the given directories.
+The `--find-links` path is the shared cache and does not change between runs. Entries without a version constraint resolve to the newest archive present in the cache.
 
 ### Parameters
 
@@ -263,7 +264,9 @@ Several runs can be supplied at once with repeated `--find-links`. Entries witho
 | `directory` | | required | Directory searched recursively for `requirements.txt` |
 | `--output` | `-o` | `~/smart-pip-collector` | Storage root; runs are created under `<root>/packages/` |
 | `--workers` | `-w` | CPU count x2 | Number of download threads |
-| `--resume` | `-r` | off | Skip packages already downloaded successfully in any previous run, retry the rest |
+| `--refresh` | | off | Ignore the cache and download every package again |
+| `--no-verify` | | off | Validate cached archives by size and structure only, skip sha256 |
+| `--resume` | `-r` | off | Deprecated no-op, cached archives are reused automatically |
 | `--index-url` | `-i` | pip config, then `https://pypi.org/simple/` | Primary index; when set explicitly, pip config and the built-in mirror list are ignored |
 | `--mirror` | `-m` | none | Additional index tried after the primary one, repeatable |
 | `--find-links` | `-f` | none | Local directory with archives, tried before any index, repeatable |
@@ -288,9 +291,10 @@ Several runs can be supplied at once with repeated `--find-links`. Entries witho
 - VCS links and direct URL requirements are not collected
 - Environment markers are not evaluated; a package guarded by a platform-specific marker is downloaded for the current platform regardless of the marker
 - An index that responds with errors other than network failures is not disabled; every package pays the retry cost against it
-- Concurrent runs sharing one storage root are not coordinated; resume state is derived from per-package reports on disk
-- A run directory keeps its own archives, so packages downloaded by an earlier run are not linked into later runs; pass several `--find-links` directories to install from more than one run
-- PyPI rate limiting is possible with a large number of requests; retry later with `--resume`
+- Concurrent runs share one cache without locking; two runs that need the same missing package may download it twice, the staging move keeps one consistent copy
+- The cache has no eviction policy and grows until removed manually
+- An unpinned requirement is satisfied by any cached version of the package, so a newer release is only fetched with `--refresh`
+- PyPI rate limiting is possible with a large number of requests; retry the same command later, cached packages are skipped
 
 ---
 
